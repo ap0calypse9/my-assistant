@@ -30,20 +30,57 @@ export class SignatureProcessingError extends Error {
   }
 }
 
-const signatureProcessingFailureReasons = [
-  'decode-failed',
-  'dimensions-too-large',
-  'no-visible-ink',
-  'output-too-large',
-] as const
+type SignatureProcessingDiagnostics = {
+  reason: SignatureProcessingFailureReason
+  stage?: 'startup' | 'read-input' | 'process-image' | 'write-output'
+  errorName?: string
+  errorCode?: string
+}
 
-const getWorkerFailureReason = (output: string) => {
+const getWorkerDiagnostics = (
+  output: string,
+): SignatureProcessingDiagnostics => {
   const reason = output.match(
     /^SIGNATURE_IMAGE_ERROR:([a-z-]+)$/m,
   )?.[1]
-  return signatureProcessingFailureReasons.find(
-    (knownReason) => knownReason === reason,
-  ) ?? 'processor-failed'
+  const stageValue = output.match(
+    /^SIGNATURE_IMAGE_STAGE:(startup|read-input|process-image|write-output)$/m,
+  )?.[1]
+  const errorName = output.match(
+    /^SIGNATURE_IMAGE_ERROR_NAME:([A-Za-z][A-Za-z0-9]{0,39})$/m,
+  )?.[1]
+  const errorCode = output.match(
+    /^SIGNATURE_IMAGE_ERROR_CODE:([A-Z0-9_]{1,40})$/m,
+  )?.[1]
+
+  let safeReason: SignatureProcessingFailureReason
+  let stage: SignatureProcessingDiagnostics['stage']
+  switch (reason) {
+    case 'decode-failed':
+    case 'dimensions-too-large':
+    case 'no-visible-ink':
+    case 'output-too-large':
+      safeReason = reason
+      break
+    default:
+      safeReason = 'processor-failed'
+  }
+
+  switch (stageValue) {
+    case 'startup':
+    case 'read-input':
+    case 'process-image':
+    case 'write-output':
+      stage = stageValue
+      break
+  }
+
+  return {
+    reason: safeReason,
+    ...(stage ? { stage } : {}),
+    ...(errorName ? { errorName } : {}),
+    ...(errorCode ? { errorCode } : {}),
+  }
 }
 
 const SIGNING_LOG_PATH = `${BOT_FILES_MOUNT_PATH}/signing.log`
@@ -332,17 +369,17 @@ export const createSignatureStorage = (options: {
               30,
             )
             if (result.exitCode !== 0) {
-              const reason = getWorkerFailureReason(
+              const diagnostics = getWorkerDiagnostics(
                 typeof result.result === 'string' ? result.result : '',
               )
               console.error('Signature image processing rejected', {
-                reason,
+                ...diagnostics,
                 mimeType: mimeType.toLowerCase(),
                 byteCount: imageBytes.byteLength,
               })
               throw new SignatureProcessingError(
                 'The image could not be processed. Send a supported image with visible ink.',
-                reason,
+                diagnostics.reason,
               )
             }
 

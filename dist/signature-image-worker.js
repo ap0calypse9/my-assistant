@@ -97,12 +97,53 @@ export const processSignatureImage = async (input) => {
     }
     return output;
 };
+let workerStage = 'startup';
+const SAFE_ERROR_NAMES = new Set([
+    'AggregateError',
+    'Error',
+    'RangeError',
+    'ReferenceError',
+    'SyntaxError',
+    'SystemError',
+    'TypeError',
+    'URIError',
+]);
+const SAFE_ERROR_CODES = new Set([
+    'EACCES',
+    'EISDIR',
+    'ELOOP',
+    'EMFILE',
+    'ENOENT',
+    'ENOTDIR',
+    'ENOSPC',
+    'EPERM',
+    'ERR_BUFFER_OUT_OF_BOUNDS',
+    'ERR_INVALID_ARG_TYPE',
+    'ERR_OUT_OF_RANGE',
+]);
+const getSafeErrorName = (error) => error instanceof Error && SAFE_ERROR_NAMES.has(error.name)
+    ? error.name
+    : 'UnknownError';
+const getSafeErrorCode = (error) => {
+    if (typeof error !== 'object' ||
+        error === null ||
+        !('code' in error) ||
+        typeof error.code !== 'string' ||
+        !SAFE_ERROR_CODES.has(error.code)) {
+        return 'OTHER_CODE';
+    }
+    return error.code;
+};
 const runWorker = async () => {
     const [inputPath, outputPath] = process.argv.slice(2);
     if (!inputPath || !outputPath) {
         throw new Error('The image processor requires input and output paths');
     }
-    const output = await processSignatureImage(await readFile(inputPath));
+    workerStage = 'read-input';
+    const input = await readFile(inputPath);
+    workerStage = 'process-image';
+    const output = await processSignatureImage(input);
+    workerStage = 'write-output';
     await writeFile(outputPath, output, { mode: 0o600 });
 };
 if (process.argv[1] &&
@@ -112,6 +153,11 @@ if (process.argv[1] &&
             ? error.reason
             : 'processor-failed';
         process.stdout.write(`SIGNATURE_IMAGE_ERROR:${reason}\n`);
+        if (!(error instanceof InvalidSignatureImageError)) {
+            process.stdout.write(`SIGNATURE_IMAGE_STAGE:${workerStage}\n` +
+                `SIGNATURE_IMAGE_ERROR_NAME:${getSafeErrorName(error)}\n` +
+                `SIGNATURE_IMAGE_ERROR_CODE:${getSafeErrorCode(error)}\n`);
+        }
         console.error(error instanceof InvalidSignatureImageError
             ? error.message
             : 'Signature image processing failed.');

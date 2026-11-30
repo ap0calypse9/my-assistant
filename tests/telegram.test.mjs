@@ -763,7 +763,12 @@ test('signature processor diagnostics omit image contents', async (t) => {
     Buffer.alloc(0),
     {
       exitCode: 1,
-      result: 'SIGNATURE_IMAGE_ERROR:no-visible-ink\n',
+      result: [
+        'SIGNATURE_IMAGE_ERROR:processor-failed',
+        'SIGNATURE_IMAGE_STAGE:process-image',
+        'SIGNATURE_IMAGE_ERROR_NAME:TypeError',
+        'SIGNATURE_IMAGE_ERROR_CODE:ERR_INVALID_ARG_TYPE',
+      ].join('\n'),
     },
   )
   const logged = []
@@ -779,7 +784,10 @@ test('signature processor diagnostics omit image contents', async (t) => {
     [
       'Signature image processing rejected',
       {
-        reason: 'no-visible-ink',
+        reason: 'processor-failed',
+        stage: 'process-image',
+        errorName: 'TypeError',
+        errorCode: 'ERR_INVALID_ARG_TYPE',
         mimeType: 'image/jpeg',
         byteCount: originalBytes.byteLength,
       },
