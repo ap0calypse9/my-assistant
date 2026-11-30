@@ -43,6 +43,7 @@ const configureEnv = (t, model) => {
     'TELEGRAM_HISTORY_CHAR_BUDGET',
     'FIRECRAWL_API_KEY',
     'DAYTONA_API_KEY',
+    'DAYTONA_TARGET',
   ]
   const originalEnv = new Map(keys.map((key) => [key, process.env[key]]))
 
@@ -164,60 +165,74 @@ const makeStep = () => {
 }
 
 const createMockSignatureDaytona = (processedImage) => {
-  const calls = { commands: [], disposed: 0, uploadedPaths: [] }
+  const calls = { commands: [], disposed: 0, uploadedPaths: [], subpaths: [] }
   const files = new Map()
   const directories = new Set([BOT_FILES_MOUNT_PATH])
   const missingFile = () =>
     Object.assign(new Error('File not found'), { statusCode: 404 })
-  const createSandbox = async () => ({
-    sandbox: {
-      fs: {
-        mkdir: async (path) => directories.add(path),
-        writeBytes: async (path, bytes) => {
-          files.set(path, Buffer.from(bytes))
-          if (path.endsWith('.jpg') || path.endsWith('.png')) {
-            calls.uploadedPaths.push(path)
-          }
+  const createSandbox = async (subpath) => {
+    calls.subpaths.push(subpath)
+    const mountedPath = subpath
+      ? `${BOT_FILES_MOUNT_PATH}/${subpath}`
+      : BOT_FILES_MOUNT_PATH
+    const resolvePath = (path) =>
+      path.startsWith(BOT_FILES_MOUNT_PATH)
+        ? `${mountedPath}${path.slice(BOT_FILES_MOUNT_PATH.length)}`
+        : path
+    directories.add(mountedPath)
+
+    return {
+      sandbox: {
+        fs: {
+          createFolder: async (path) => directories.add(resolvePath(path)),
+          uploadFile: async (bytes, path) => {
+            const resolvedPath = resolvePath(path)
+            files.set(resolvedPath, Buffer.from(bytes))
+            if (path.endsWith('.jpg') || path.endsWith('.png')) {
+              calls.uploadedPaths.push(resolvedPath)
+            }
+          },
+          downloadFile: async (path) => {
+            const bytes = files.get(resolvePath(path))
+            if (!bytes) throw missingFile()
+            return bytes
+          },
+          deleteFile: async (path) => {
+            const resolvedPath = resolvePath(path)
+            const matches = [...files.keys()].filter(
+              (filePath) =>
+                filePath === resolvedPath ||
+                filePath.startsWith(`${resolvedPath}/`),
+            )
+            if (matches.length === 0 && !directories.has(resolvedPath)) {
+              throw missingFile()
+            }
+            for (const filePath of matches) files.delete(filePath)
+            directories.delete(resolvedPath)
+            for (const directory of [...directories]) {
+              if (directory.startsWith(`${resolvedPath}/`)) {
+                directories.delete(directory)
+              }
+            }
+          },
         },
-        writeText: async (path, text) => files.set(path, Buffer.from(text)),
-        readBytes: async (path) => {
-          const bytes = files.get(path)
-          if (!bytes) throw missingFile()
-          return bytes
-        },
-        readText: async (path) => {
-          const bytes = files.get(path)
-          if (!bytes) throw missingFile()
-          return bytes.toString('utf8')
-        },
-        remove: async (path) => {
-          const matches = [...files.keys()].filter(
-            (filePath) =>
-              filePath === path || filePath.startsWith(`${path}/`),
-          )
-          if (matches.length === 0 && !directories.has(path)) {
-            throw missingFile()
-          }
-          for (const filePath of matches) files.delete(filePath)
-          directories.delete(path)
-          for (const directory of [...directories]) {
-            if (directory.startsWith(`${path}/`)) directories.delete(directory)
-          }
+        process: {
+          executeCommand: async (command) => {
+            calls.commands.push(command)
+            const [binary, _worker, inputPath, outputPath] =
+              command.split(' ')
+            assert.equal(binary, 'node')
+            assert.ok(files.has(resolvePath(inputPath)))
+            files.set(resolvePath(outputPath), Buffer.from(processedImage))
+            return { exitCode: 0, output: '' }
+          },
         },
       },
-      exec: async (command) => {
-        calls.commands.push(command.argv)
-        const [binary, _worker, inputPath, outputPath] = command.argv
-        assert.equal(binary, 'node')
-        assert.ok(files.has(inputPath))
-        files.set(outputPath, Buffer.from(processedImage))
-        return { exitCode: 0, output: '' }
+      dispose: async () => {
+        calls.disposed += 1
       },
-    },
-    dispose: async () => {
-      calls.disposed += 1
-    },
-  })
+    }
+  }
 
   return {
     calls,
@@ -682,13 +697,13 @@ test('Daytona signature storage isolates user paths and cleans temporary uploads
   assert.deepEqual(signature.image, processedImage)
   assert.equal(
     runtime.files.get(
-      `${BOT_FILES_MOUNT_PATH}/signatures/456/signature.json`,
+      `${BOT_FILES_MOUNT_PATH}/users/456/signature.json`,
     ).toString(),
     JSON.stringify({ signerName: 'Jane Doe' }),
   )
   assert.ok(
     runtime.files.has(
-      `${BOT_FILES_MOUNT_PATH}/signatures/456/signature.png`,
+      `${BOT_FILES_MOUNT_PATH}/users/456/signature.png`,
     ),
   )
   assert.equal(
@@ -718,6 +733,97 @@ test('Daytona signature storage isolates user paths and cleans temporary uploads
   })
   assert.equal(log.includes('private original image bytes'), false)
   assert.equal(runtime.calls.disposed, 6)
+  assert.deepEqual(runtime.calls.subpaths, [
+    'users/456',
+    'users/456',
+    'users/789',
+    'users/456',
+    'users/456',
+    undefined,
+  ])
+})
+
+test('creates ephemeral v0 sandboxes using the named volume, user subpath, and target env', async (t) => {
+  const originalTarget = process.env.DAYTONA_TARGET
+  t.after(() => {
+    if (originalTarget === undefined) {
+      delete process.env.DAYTONA_TARGET
+    } else {
+      process.env.DAYTONA_TARGET = originalTarget
+    }
+  })
+
+  const volumeLookups = []
+  const createOptions = []
+  const deleteCalls = []
+  const closeCalls = []
+  const sandbox = {
+    fs: {
+      downloadFile: async () => {
+        throw Object.assign(new Error('File not found'), { statusCode: 404 })
+      },
+    },
+    process: {},
+  }
+  const storage = createSignatureStorage({
+    createDaytonaClient: () => ({
+      v0: {
+        volume: {
+          get: async (...args) => {
+            volumeLookups.push(args)
+            return { id: 'existing-volume-id', state: 'ready' }
+          },
+        },
+        create: async (options) => {
+          createOptions.push(options)
+          return sandbox
+        },
+        delete: async (...args) => deleteCalls.push(args),
+      },
+      close: async () => closeCalls.push(true),
+    }),
+  })
+
+  delete process.env.DAYTONA_TARGET
+  assert.equal(await storage.getSignature(456), undefined)
+  process.env.DAYTONA_TARGET = 'us-east'
+  assert.equal(await storage.getSignature(789), undefined)
+
+  assert.deepEqual(volumeLookups, [
+    [BOT_FILES_VOLUME_NAME, false],
+    [BOT_FILES_VOLUME_NAME, false],
+  ])
+  assert.deepEqual(
+    createOptions.map(({ target, volumes }) => ({ target, volumes })),
+    [
+      {
+        target: 'us',
+        volumes: [{
+          volumeId: 'existing-volume-id',
+          mountPath: BOT_FILES_MOUNT_PATH,
+          subpath: 'users/456',
+        }],
+      },
+      {
+        target: 'us-east',
+        volumes: [{
+          volumeId: 'existing-volume-id',
+          mountPath: BOT_FILES_MOUNT_PATH,
+          subpath: 'users/789',
+        }],
+      },
+    ],
+  )
+  assert.ok(createOptions.every((options) =>
+    options.ephemeral &&
+    options.ttlMinutes === 15 &&
+    options.networkBlockAll,
+  ))
+  assert.equal(deleteCalls.length, 2)
+  assert.ok(deleteCalls.every(([deletedSandbox, timeout, wait]) =>
+    deletedSandbox === sandbox && timeout === 60 && wait,
+  ))
+  assert.equal(closeCalls.length, 2)
 })
 
 test('my signature and delete commands use only the requesting Telegram user ID', async (t) => {

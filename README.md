@@ -23,7 +23,7 @@ The Telegram assistant can search for current information and read public pages 
 
 ## Daytona sandbox smoke test
 
-Create a Daytona API key at [the Daytona dashboard](https://app.daytona.com/dashboard/keys), then set `DAYTONA_API_KEY` in your shell or local, git-ignored `.env` file. Daytona sandbox creation is pinned to the US region (`us`). The smoke test uses the Daytona v0 API to create a TypeScript sandbox, run `Hello World`, print the captured output, and delete the sandbox. It requires Node.js 22.15 or newer.
+Create a Daytona API key at [the Daytona dashboard](https://app.daytona.com/dashboard/keys), then set `DAYTONA_API_KEY` in your shell or local, git-ignored `.env` file. The bot uses the `@daytona/sdk` v0 compatibility namespace to call the Daytona v0 platform; it does not use the v2 API. Set `DAYTONA_TARGET` to override the region; it defaults to `us`. The smoke test creates a TypeScript sandbox in that region, runs `Hello World`, prints the captured output, and deletes the sandbox. It requires Node.js 22.15 or newer.
 
 ```sh
 npm run daytona:hello-world
@@ -37,7 +37,7 @@ The bot accepts supported documents and photos up to 10 MB in private chats. For
 
 ### Personal signatures
 
-Configure `DAYTONA_API_KEY` in Railway and local `.env`. On first use, the bot creates the persistent Daytona Volume `telegram-bot-files` if it does not exist. It stores each user's processed signature and signer name under a directory keyed by that user's Telegram ID, and keeps a signing log on the same Volume. No signature image, signer name, or confirmation record is stored in Neon.
+Configure `DAYTONA_API_KEY` in Railway and local `.env`, and create the persistent Daytona Volume `telegram-bot-files` in the same Daytona organization. Each ephemeral v0 sandbox looks up that existing volume by name; it does not create one. Signature operations mount only the sender's `users/<telegram_user_id>` subpath at `/mnt/bot-files`. The signing audit log is kept at the volume root. `DAYTONA_TARGET` selects the sandbox region and defaults to `us`. No signature image, signer name, or confirmation record is stored in Neon.
 
 Send a JPEG, PNG, BMP, GIF, or TIFF image with a caption such as `/setsignature Jane Doe` to save your own signature. Use `/mysignature` to review it and `/deletesignature` to remove it. Image processing occurs in a network-blocked, auto-deleting Daytona sandbox; only the processed PNG and signer metadata are written to the persistent Volume. The Telegram upload is capped at 10 MB.
 

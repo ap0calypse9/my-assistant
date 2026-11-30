@@ -1,1 +1,1 @@
-export const DAYTONA_US_REGION = 'us';
+export const getDaytonaTarget = () => process.env.DAYTONA_TARGET?.trim() || 'us';

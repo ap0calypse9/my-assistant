@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Daytona } from '@daytona/sdk';
-import { DAYTONA_US_REGION } from './daytona-config.js';
+import { getDaytonaTarget } from './daytona-config.js';
 import { validateSignerName } from './pdf-signature.js';
 import { MAX_TELEGRAM_FILE_BYTES } from './telegram-api.js';
 export const BOT_FILES_VOLUME_NAME = 'telegram-bot-files';
@@ -13,8 +13,9 @@ export class SignatureUploadTooLargeError extends Error {
 }
 export class SignatureProcessingError extends Error {
 }
-const SIGNATURES_PATH = `${BOT_FILES_MOUNT_PATH}/signatures`;
 const SIGNING_LOG_PATH = `${BOT_FILES_MOUNT_PATH}/signing.log`;
+const SIGNATURE_IMAGE_PATH = `${BOT_FILES_MOUNT_PATH}/signature.png`;
+const SIGNATURE_METADATA_PATH = `${BOT_FILES_MOUNT_PATH}/signature.json`;
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const MIME_EXTENSIONS = {
     'image/bmp': 'bmp',
@@ -37,33 +38,33 @@ const requireTelegramUserId = (userId) => {
     }
     return String(userId);
 };
-const getUserSignaturePath = (userId) => `${SIGNATURES_PATH}/${requireTelegramUserId(userId)}`;
-const createDaytonaSignatureSandbox = async () => {
-    const daytona = new Daytona();
+const getUserSignaturePath = (userId) => `users/${requireTelegramUserId(userId)}`;
+const createDaytonaSignatureSandbox = (createClient = () => new Daytona()) => async (subpath) => {
+    const daytona = createClient();
     try {
-        const volume = await daytona.v2.volumes.get(BOT_FILES_VOLUME_NAME, {
-            create: true,
-        });
-        const image = await daytona.v2.images.pull('node:22-bookworm-slim', {
-            name: 'telegram-bot-node-22',
-            region: DAYTONA_US_REGION,
-            timeoutSeconds: 300,
-        });
-        const sandbox = await daytona.v2.create(image.id, {
-            region: DAYTONA_US_REGION,
-            persistent: false,
-            autoDelete: true,
-            lifecyclePolicy: { timeoutSeconds: 900, onTimeout: 'delete' },
-            networkPolicy: { blockAll: true },
+        const volume = await daytona.v0.volume.get(BOT_FILES_VOLUME_NAME, false);
+        if (volume.state !== 'ready') {
+            throw new Error(`Daytona volume ${BOT_FILES_VOLUME_NAME} is not ready for mounting`);
+        }
+        const sandbox = await daytona.v0.create({
+            language: 'typescript',
+            target: getDaytonaTarget(),
+            ephemeral: true,
+            ttlMinutes: 15,
+            networkBlockAll: true,
             volumes: [
-                { volumeId: volume.id, mountPath: BOT_FILES_MOUNT_PATH },
+                {
+                    volumeId: volume.id,
+                    mountPath: BOT_FILES_MOUNT_PATH,
+                    ...(subpath ? { subpath } : {}),
+                },
             ],
         });
         return {
             sandbox,
             dispose: async () => {
                 try {
-                    await daytona.v2.delete(sandbox);
+                    await daytona.v0.delete(sandbox, 60, true);
                 }
                 finally {
                     await daytona.close();
@@ -94,8 +95,8 @@ const loadWorkerScript = async () => {
     }
     throw new Error('Signature image processor is missing; run npm run build before starting the bot.', { cause: lastError });
 };
-const withSandbox = async (createSandbox, operation) => {
-    const runtime = await createSandbox();
+const withSandbox = async (createSandbox, operation, subpath) => {
+    const runtime = await createSandbox(subpath);
     let operationError;
     try {
         return await operation(runtime.sandbox);
@@ -126,9 +127,10 @@ const parseStoredSignerName = (text) => {
     }
     return validateSignerName(value.signerName);
 };
-const readStoredSignerName = async (sandbox, userId) => {
+const readStoredSignerName = async (sandbox) => {
     try {
-        return parseStoredSignerName(await sandbox.fs.readText(`${getUserSignaturePath(userId)}/signature.json`));
+        const bytes = await sandbox.fs.downloadFile(SIGNATURE_METADATA_PATH);
+        return parseStoredSignerName(bytes.toString('utf8'));
     }
     catch (error) {
         if (isNotFoundError(error))
@@ -142,17 +144,31 @@ const requirePng = (bytes) => {
         throw new Error('The stored signature image is invalid');
     }
 };
+const uploadFile = (sandbox, path, bytes) => sandbox.fs.uploadFile(Buffer.from(bytes), path);
+const removeIfPresent = async (sandbox, path) => {
+    try {
+        await sandbox.fs.deleteFile(path);
+        return true;
+    }
+    catch (error) {
+        if (isNotFoundError(error))
+            return false;
+        throw error;
+    }
+};
 export const createSignatureStorage = (options = {}) => {
-    const createSandbox = options.createSandbox ?? createDaytonaSignatureSandbox;
+    const createSandbox = options.createSandbox ??
+        createDaytonaSignatureSandbox(options.createDaytonaClient);
     const readProcessor = options.readWorkerScript ?? loadWorkerScript;
     return {
         async getSignerName(userId) {
             return withSandbox(createSandbox, async (sandbox) => {
-                const signerName = await readStoredSignerName(sandbox, userId);
+                const signerName = await readStoredSignerName(sandbox);
                 if (!signerName)
                     return undefined;
                 try {
-                    await sandbox.fs.stat(`${getUserSignaturePath(userId)}/signature.png`);
+                    const image = await sandbox.fs.downloadFile(SIGNATURE_IMAGE_PATH);
+                    requirePng(image);
                     return signerName;
                 }
                 catch (error) {
@@ -160,17 +176,17 @@ export const createSignatureStorage = (options = {}) => {
                         return undefined;
                     throw error;
                 }
-            });
+            }, getUserSignaturePath(userId));
         },
         async getSignature(userId) {
             return withSandbox(createSandbox, async (sandbox) => {
-                const signerName = await readStoredSignerName(sandbox, userId);
+                const signerName = await readStoredSignerName(sandbox);
                 if (!signerName)
                     return undefined;
-                const image = Buffer.from(await sandbox.fs.readBytes(`${getUserSignaturePath(userId)}/signature.png`, { maxResponseBytes: MAX_STORED_SIGNATURE_BYTES }));
+                const image = Buffer.from(await sandbox.fs.downloadFile(SIGNATURE_IMAGE_PATH));
                 requirePng(image);
                 return { image, signerName };
-            });
+            }, getUserSignaturePath(userId));
         },
         async setSignature(userId, signerNameInput, imageBytes, mimeType) {
             const signerName = validateSignerName(signerNameInput);
@@ -187,47 +203,35 @@ export const createSignatureStorage = (options = {}) => {
                 const inputPath = `${temporaryDirectory}/original.${extension}`;
                 const workerPath = `${temporaryDirectory}/processor.mjs`;
                 const outputPath = `${temporaryDirectory}/signature.png`;
-                await sandbox.fs.mkdir(temporaryDirectory, { mode: '0700' });
+                await sandbox.fs.createFolder(temporaryDirectory, '700');
                 try {
-                    await sandbox.fs.writeBytes(inputPath, imageBytes);
-                    await sandbox.fs.writeText(workerPath, workerScript);
-                    const result = await sandbox.exec({ argv: ['node', workerPath, inputPath, outputPath] }, { executionTimeoutSeconds: 30 });
+                    await uploadFile(sandbox, inputPath, imageBytes);
+                    await uploadFile(sandbox, workerPath, workerScript);
+                    const result = await sandbox.process.executeCommand(`node ${workerPath} ${inputPath} ${outputPath}`, undefined, undefined, 30);
                     if (result.exitCode !== 0) {
                         throw new SignatureProcessingError('The image could not be processed. Send a supported image with visible ink.');
                     }
-                    const processedImage = Buffer.from(await sandbox.fs.readBytes(outputPath, {
-                        maxResponseBytes: MAX_STORED_SIGNATURE_BYTES,
-                    }));
+                    const processedImage = Buffer.from(await sandbox.fs.downloadFile(outputPath));
                     try {
                         requirePng(processedImage);
                     }
                     catch (error) {
                         throw new SignatureProcessingError('The image processor returned an invalid signature image.', { cause: error });
                     }
-                    const userDirectory = getUserSignaturePath(userId);
-                    await sandbox.fs.mkdir(SIGNATURES_PATH, { mode: '0700' });
-                    await sandbox.fs.mkdir(userDirectory, { mode: '0700' });
-                    await sandbox.fs.writeBytes(`${userDirectory}/signature.png`, processedImage, { atomic: true });
-                    await sandbox.fs.writeText(`${userDirectory}/signature.json`, JSON.stringify({ signerName }), { atomic: true });
+                    await uploadFile(sandbox, SIGNATURE_IMAGE_PATH, processedImage);
+                    await uploadFile(sandbox, SIGNATURE_METADATA_PATH, JSON.stringify({ signerName }));
                 }
                 finally {
-                    await sandbox.fs.remove(temporaryDirectory, { recursive: true });
+                    await sandbox.fs.deleteFile(temporaryDirectory, true);
                 }
-            });
+            }, getUserSignaturePath(userId));
         },
         async deleteSignature(userId) {
             return withSandbox(createSandbox, async (sandbox) => {
-                const userDirectory = getUserSignaturePath(userId);
-                try {
-                    await sandbox.fs.remove(userDirectory, { recursive: true });
-                    return true;
-                }
-                catch (error) {
-                    if (isNotFoundError(error))
-                        return false;
-                    throw error;
-                }
-            });
+                const imageRemoved = await removeIfPresent(sandbox, SIGNATURE_IMAGE_PATH);
+                const metadataRemoved = await removeIfPresent(sandbox, SIGNATURE_METADATA_PATH);
+                return imageRemoved || metadataRemoved;
+            }, getUserSignaturePath(userId));
         },
         async appendSigningLog(entry) {
             requireTelegramUserId(entry.userId);
@@ -249,15 +253,13 @@ export const createSignatureStorage = (options = {}) => {
             await withSandbox(createSandbox, async (sandbox) => {
                 let currentLog = '';
                 try {
-                    currentLog = await sandbox.fs.readText(SIGNING_LOG_PATH);
+                    currentLog = (await sandbox.fs.downloadFile(SIGNING_LOG_PATH)).toString('utf8');
                 }
                 catch (error) {
                     if (!isNotFoundError(error))
                         throw error;
                 }
-                await sandbox.fs.writeText(SIGNING_LOG_PATH, currentLog + line, {
-                    atomic: true,
-                });
+                await uploadFile(sandbox, SIGNING_LOG_PATH, currentLog + line);
             });
         },
     };
