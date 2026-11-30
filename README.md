@@ -23,8 +23,30 @@ The Telegram assistant can search for current information and read public pages 
 
 ## Daytona sandbox smoke test
 
-Create a Daytona API key at [the Daytona dashboard](https://app.daytona.io/dashboard/keys), then set `DAYTONA_API_KEY` in your shell or local, git-ignored `.env` file. The smoke test uses the Daytona v0 API to create a TypeScript sandbox, run `Hello World`, print the captured output, and delete the sandbox. It requires Node.js 22.15 or newer.
+Create a Daytona API key at [the Daytona dashboard](https://app.daytona.com/dashboard/keys), then set `DAYTONA_API_KEY` in your shell or local, git-ignored `.env` file. The smoke test uses the Daytona v0 API to create a TypeScript sandbox, run `Hello World`, print the captured output, and delete the sandbox. It requires Node.js 22.15 or newer.
 
 ```sh
 npm run daytona:hello-world
 ```
+
+## Telegram file handling and signature stamps
+
+Set `ALLOWED_TELEGRAM_USER_IDS` to a comma-separated list of Telegram numeric user IDs. This is required; the webhook ignores users not on the list and fails closed if the setting is missing or invalid. Configure it both in Railway's service variables and in the local, git-ignored `.env` file.
+
+The bot accepts supported documents and photos up to 10 MB in private chats. For desktop edits, configure `DAYTONA_API_KEY` in Railway and local `.env`; each edit runs in an ephemeral, network-blocked sandbox. The bot returns an output file only after the desktop tool exports it from `workspace/output`.
+
+### Personal signatures
+
+Configure `DAYTONA_API_KEY` in Railway and local `.env`. On first use, the bot creates the persistent Daytona Volume `telegram-bot-files` if it does not exist. It stores each user's processed signature and signer name under a directory keyed by that user's Telegram ID, and keeps a signing log on the same Volume. No signature image, signer name, or confirmation record is stored in Neon.
+
+Send a JPEG, PNG, BMP, GIF, or TIFF image with a caption such as `/setsignature Jane Doe` to save your own signature. Use `/mysignature` to review it and `/deletesignature` to remove it. Image processing occurs in a network-blocked, auto-deleting Daytona sandbox; only the processed PNG and signer metadata are written to the persistent Volume. The Telegram upload is capped at 10 MB.
+
+To sign a PDF, send it with a caption such as `Sign page 2 at bottom-right`. The bot uses only the requesting user's saved signature, shows the filename, page, position, and signer name, then waits for `/confirm <id>`; `/cancel <id>` cancels the request. The resulting stamp visibly includes the signer name and UTC date/time. This is a visible image stamp, not a cryptographic signature. A short JSONL audit entry contains only the Telegram user ID, output filename, timestamp, and output SHA-256 hash.
+
+Pending confirmations are correlated by Inngest and do not require a Neon table. To remove the previous signature configuration, delete `SIGNATURE_PNG_BASE64` and `SIGNATURE_SIGNER_NAME` from your local `.env` and the Railway service variables. If the previous migration was applied, remove its table from Neon with:
+
+```sql
+DROP TABLE IF EXISTS telegram_pending_signatures;
+```
+
+Keep the `telegram_messages` table and `ALLOWED_TELEGRAM_USER_IDS`; the latter continues to protect every Telegram command.

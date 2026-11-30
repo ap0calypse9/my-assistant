@@ -1,6 +1,9 @@
 import { Hono } from 'hono'
-import { timingSafeEqual } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { inngest } from './inngest/client.js'
+import { isAllowedTelegramUser } from './telegram-auth.js'
+import { sanitizeTelegramFileName } from './telegram-api.js'
+import type { TelegramAttachment } from './telegram-types.js'
 
 const telegram = new Hono()
 
@@ -17,6 +20,101 @@ const webhookSecretMatches = (received: string | undefined, expected: string) =>
     receivedBytes.length === expectedBytes.length &&
     timingSafeEqual(receivedBytes, expectedBytes)
   )
+}
+
+const inferMimeType = (fileName: string, mimeType: unknown) => {
+  if (
+    typeof mimeType === 'string' &&
+    /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(mimeType)
+  ) {
+    return mimeType.toLowerCase()
+  }
+
+  const extension = fileName.toLowerCase().split('.').at(-1)
+  const byExtension: Record<string, string> = {
+    csv: 'text/csv',
+    jpeg: 'image/jpeg',
+    jpg: 'image/jpeg',
+    json: 'application/json',
+    md: 'text/markdown',
+    pdf: 'application/pdf',
+    png: 'image/png',
+    txt: 'text/plain',
+    webp: 'image/webp',
+  }
+  return extension ? byExtension[extension] ?? 'application/octet-stream' : 'application/octet-stream'
+}
+
+const parseAttachment = (
+  message: Record<string, unknown>,
+  updateId: number,
+): TelegramAttachment | undefined => {
+  const document = isRecord(message.document) ? message.document : undefined
+  if (document && typeof document.file_id === 'string') {
+    const fileName =
+      typeof document.file_name === 'string'
+        ? sanitizeTelegramFileName(document.file_name)
+        : `document-${updateId}`
+    return {
+      fileId: document.file_id,
+      fileName,
+      mimeType: inferMimeType(fileName, document.mime_type),
+      ...(typeof document.file_size === 'number' &&
+      Number.isSafeInteger(document.file_size) &&
+      document.file_size >= 0
+        ? { fileSize: document.file_size }
+        : {}),
+    }
+  }
+
+  if (Array.isArray(message.photo)) {
+    const photo = [...message.photo]
+      .reverse()
+      .find((item) => isRecord(item) && typeof item.file_id === 'string')
+    if (isRecord(photo) && typeof photo.file_id === 'string') {
+      return {
+        fileId: photo.file_id,
+        fileName: `photo-${updateId}.jpg`,
+        mimeType: 'image/jpeg',
+        ...(typeof photo.file_size === 'number' &&
+        Number.isSafeInteger(photo.file_size) &&
+        photo.file_size >= 0
+          ? { fileSize: photo.file_size }
+          : {}),
+      }
+    }
+  }
+
+  return undefined
+}
+
+const signatureRequestIntent = /\b(?:sign(?:ing|ature)?|stamp\s+(?:my|the)\s+signature)\b/i
+
+const signatureConfirmation = (text: string) => {
+  const match = text.match(
+    /^\/(confirm|cancel)(?:@[a-z0-9_]+)?\s+([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\s*$/i,
+  )
+  return match
+    ? {
+        action: match[1].toLowerCase() as 'confirm' | 'cancel',
+        requestId: match[2],
+      }
+    : undefined
+}
+
+const parseSignatureCommand = (text: string) => {
+  const match = text.match(
+    /^\/(setsignature|mysignature|deletesignature)(?:@[a-z0-9_]+)?(?:\s+([\s\S]*))?$/i,
+  )
+  return match
+    ? {
+        command: match[1].toLowerCase() as
+          | 'setsignature'
+          | 'mysignature'
+          | 'deletesignature',
+        argument: match[2]?.trim() ?? '',
+      }
+    : undefined
 }
 
 telegram.post('/webhook', async (c) => {
@@ -58,23 +156,86 @@ telegram.post('/webhook', async (c) => {
 
   const message = isRecord(update.message) ? update.message : undefined
   const chat = message && isRecord(message.chat) ? message.chat : undefined
-  const text = message?.text
   const chatId = chat?.id
 
+  if (!message || (typeof chatId !== 'number' && typeof chatId !== 'string')) {
+    return c.json({ ok: true })
+  }
+
+  const from = isRecord(message.from) ? message.from : undefined
+  const userId = from?.id
   if (
-    typeof text !== 'string' ||
-    !text.trim() ||
-    (typeof chatId !== 'number' && typeof chatId !== 'string')
+    typeof userId !== 'number' ||
+    !Number.isSafeInteger(userId) ||
+    userId <= 0
   ) {
     return c.json({ ok: true })
   }
 
+  let allowed: boolean
   try {
-    await inngest.send({
-      id: String(updateId),
-      name: 'telegram/message.received',
-      data: { updateId, chatId, text },
-    })
+    allowed = isAllowedTelegramUser(userId)
+  } catch (error) {
+    console.error(
+      'Telegram user allowlist is not configured correctly',
+      error instanceof Error ? error.message : 'Unknown configuration error',
+    )
+    return c.json(
+      { ok: false, error: 'Telegram user allowlist is not configured' },
+      500,
+    )
+  }
+  if (!allowed) {
+    return c.json({ ok: true })
+  }
+
+  const text =
+    typeof message.text === 'string'
+      ? message.text.trim()
+      : typeof message.caption === 'string'
+        ? message.caption.trim()
+        : ''
+  const attachment = parseAttachment(message, updateId)
+  if (!text && !attachment) {
+    return c.json({ ok: true })
+  }
+
+  const eventBase = {
+    updateId,
+    chatId,
+    userId,
+    chatType: chat && typeof chat.type === 'string' ? chat.type : 'unknown',
+    text,
+    ...(attachment ? { attachment } : {}),
+  }
+  const confirmation = signatureConfirmation(text)
+  const signatureCommand = parseSignatureCommand(text)
+  const event = confirmation
+    ? {
+        id: String(updateId),
+        name: 'telegram/signature.confirmation',
+        data: { updateId, chatId, userId, ...confirmation },
+      }
+      : signatureCommand
+        ? {
+            id: String(updateId),
+            name: 'telegram/signature.command',
+            data: { ...eventBase, ...signatureCommand },
+          }
+        : attachment && signatureRequestIntent.test(text)
+      ? {
+          id: String(updateId),
+          name: 'telegram/signature.requested',
+          data: { ...eventBase, requestId: randomUUID() },
+        }
+      : {
+          id: String(updateId),
+          name: 'telegram/message.received',
+          data: eventBase,
+        }
+
+  try {
+    await inngest.send(event)
   } catch (error) {
     console.error('Failed to enqueue Telegram update', error)
     return c.json({ ok: false, error: 'Failed to queue Telegram update' }, 502)

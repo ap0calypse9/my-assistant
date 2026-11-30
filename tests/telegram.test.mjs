@@ -3,6 +3,31 @@ import { test } from 'node:test'
 import { inngest } from '../src/inngest/client.ts'
 import { runTelegramReply } from '../src/inngest/telegram-reply.ts'
 import { telegramHistory } from '../src/telegram-history.ts'
+import {
+  downloadTelegramFile,
+  MAX_TELEGRAM_FILE_BYTES,
+  sendTelegramDocument,
+  sendTelegramPhoto,
+} from '../src/telegram-api.ts'
+import { PDFDocument } from 'pdf-lib'
+import { Jimp, JimpMime } from 'jimp'
+import {
+  parseSignatureInstructions,
+  stampPdfWithSignature,
+} from '../src/pdf-signature.ts'
+import { createDaytonaComputerTools } from '../src/daytona-computer-tools.ts'
+import {
+  runTelegramSignatureCommand,
+  runTelegramSignatureConfirmation,
+  runTelegramSignatureLog,
+  runTelegramSignatureRequest,
+} from '../src/inngest/telegram-signature.ts'
+import {
+  BOT_FILES_MOUNT_PATH,
+  BOT_FILES_VOLUME_NAME,
+  createSignatureStorage,
+} from '../src/signature-storage.ts'
+import { processSignatureImage } from '../src/signature-image-worker.ts'
 import app from '../src/app.ts'
 
 const defaultModel = 'gemini-3.5-flash-lite'
@@ -11,11 +36,13 @@ const configureEnv = (t, model) => {
   const keys = [
     'TELEGRAM_BOT_TOKEN',
     'TELEGRAM_WEBHOOK_SECRET',
+    'ALLOWED_TELEGRAM_USER_IDS',
     'GOOGLE_GENERATIVE_AI_API_KEY',
     'GEMINI_MODEL',
     'TELEGRAM_HISTORY_LIMIT',
     'TELEGRAM_HISTORY_CHAR_BUDGET',
     'FIRECRAWL_API_KEY',
+    'DAYTONA_API_KEY',
   ]
   const originalEnv = new Map(keys.map((key) => [key, process.env[key]]))
 
@@ -32,6 +59,7 @@ const configureEnv = (t, model) => {
   Object.assign(process.env, {
     TELEGRAM_BOT_TOKEN: 'test-telegram-token',
     TELEGRAM_WEBHOOK_SECRET: 'test-webhook-secret',
+    ALLOWED_TELEGRAM_USER_IDS: '456',
     GOOGLE_GENERATIVE_AI_API_KEY: 'test-google-api-key',
     FIRECRAWL_API_KEY: 'test-firecrawl-api-key',
   })
@@ -135,10 +163,89 @@ const makeStep = () => {
   return { calls, step }
 }
 
+const createMockSignatureDaytona = (processedImage) => {
+  const calls = { commands: [], disposed: 0, uploadedPaths: [] }
+  const files = new Map()
+  const directories = new Set([BOT_FILES_MOUNT_PATH])
+  const missingFile = () =>
+    Object.assign(new Error('File not found'), { statusCode: 404 })
+  const createSandbox = async () => ({
+    sandbox: {
+      fs: {
+        mkdir: async (path) => directories.add(path),
+        writeBytes: async (path, bytes) => {
+          files.set(path, Buffer.from(bytes))
+          if (path.endsWith('.jpg') || path.endsWith('.png')) {
+            calls.uploadedPaths.push(path)
+          }
+        },
+        writeText: async (path, text) => files.set(path, Buffer.from(text)),
+        readBytes: async (path) => {
+          const bytes = files.get(path)
+          if (!bytes) throw missingFile()
+          return bytes
+        },
+        readText: async (path) => {
+          const bytes = files.get(path)
+          if (!bytes) throw missingFile()
+          return bytes.toString('utf8')
+        },
+        remove: async (path) => {
+          const matches = [...files.keys()].filter(
+            (filePath) =>
+              filePath === path || filePath.startsWith(`${path}/`),
+          )
+          if (matches.length === 0 && !directories.has(path)) {
+            throw missingFile()
+          }
+          for (const filePath of matches) files.delete(filePath)
+          directories.delete(path)
+          for (const directory of [...directories]) {
+            if (directory.startsWith(`${path}/`)) directories.delete(directory)
+          }
+        },
+      },
+      exec: async (command) => {
+        calls.commands.push(command.argv)
+        const [binary, _worker, inputPath, outputPath] = command.argv
+        assert.equal(binary, 'node')
+        assert.ok(files.has(inputPath))
+        files.set(outputPath, Buffer.from(processedImage))
+        return { exitCode: 0, output: '' }
+      },
+    },
+    dispose: async () => {
+      calls.disposed += 1
+    },
+  })
+
+  return {
+    calls,
+    files,
+    storage: createSignatureStorage({
+      createSandbox,
+      readWorkerScript: async () => 'mock signature image worker',
+    }),
+  }
+}
+
 const validUpdate = {
   update_id: 123456,
-  message: { chat: { id: 123 }, text: 'Original user message' },
+  message: {
+    chat: { id: 123, type: 'private' },
+    from: { id: 456 },
+    text: 'Original user message',
+  },
 }
+
+const telegramEvent = (text = 'Original user message', extra = {}) => ({
+  updateId: 123456,
+  chatId: 123,
+  userId: 456,
+  chatType: 'private',
+  text,
+  ...extra,
+})
 
 const postWebhook = (update = validUpdate, secret = 'test-webhook-secret') =>
   app.request('/telegram/webhook', {
@@ -180,6 +287,8 @@ test('enqueues a Telegram update using update_id and returns immediately', async
       data: {
         updateId: 123456,
         chatId: 123,
+        userId: 456,
+        chatType: 'private',
         text: 'Original user message',
       },
     },
@@ -232,12 +341,663 @@ test('preserves empty-message handling without enqueueing an event', async (t) =
 
   const response = await postWebhook({
     update_id: 456,
-    message: { chat: { id: 123 }, text: '  ' },
+    message: {
+      chat: { id: 123, type: 'private' },
+      from: { id: 456 },
+      text: '  ',
+    },
   })
 
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), { ok: true })
   assert.equal(send.mock.callCount(), 0)
+})
+
+test('enqueues document metadata and caption for the authorized user', async (t) => {
+  configureEnv(t)
+  const { events } = mockInngestSend(t)
+  const response = await postWebhook({
+    update_id: 789,
+    message: {
+      chat: { id: 123, type: 'private' },
+      from: { id: 456 },
+      caption: 'Summarize this',
+      document: {
+        file_id: 'telegram-file-id',
+        file_name: '../report.pdf',
+        mime_type: 'application/pdf',
+        file_size: 2048,
+      },
+    },
+  })
+
+  assert.equal(response.status, 200)
+  assert.deepEqual(events[0], {
+    id: '789',
+    name: 'telegram/message.received',
+    data: {
+      updateId: 789,
+      chatId: 123,
+      userId: 456,
+      chatType: 'private',
+      text: 'Summarize this',
+      attachment: {
+        fileId: 'telegram-file-id',
+        fileName: '.._report.pdf',
+        mimeType: 'application/pdf',
+        fileSize: 2048,
+      },
+    },
+  })
+})
+
+test('does not enqueue files sent by users outside the allowlist', async (t) => {
+  configureEnv(t)
+  const { send } = mockInngestSend(t)
+  const response = await postWebhook({
+    update_id: 790,
+    message: {
+      chat: { id: 123, type: 'private' },
+      from: { id: 999 },
+      document: { file_id: 'untrusted-file', file_name: 'document.txt' },
+    },
+  })
+
+  assert.equal(response.status, 200)
+  assert.equal(send.mock.callCount(), 0)
+})
+
+test('routes signature requests to the explicit-confirmation workflow', async (t) => {
+  configureEnv(t)
+  const { events } = mockInngestSend(t)
+  const response = await postWebhook({
+    update_id: 791,
+    message: {
+      chat: { id: 123, type: 'private' },
+      from: { id: 456 },
+      caption: 'Sign page 2 at bottom-right',
+      document: {
+        file_id: 'pdf-file-id',
+        file_name: 'contract.pdf',
+        mime_type: 'application/pdf',
+      },
+    },
+  })
+
+  assert.equal(response.status, 200)
+  assert.equal(events[0].name, 'telegram/signature.requested')
+  assert.match(events[0].data.requestId, /^[0-9a-f-]{36}$/i)
+  assert.equal(events[0].data.text, 'Sign page 2 at bottom-right')
+})
+
+test('routes signature management commands with update_id deduplication', async (t) => {
+  configureEnv(t)
+  const { events } = mockInngestSend(t)
+  const response = await postWebhook({
+    update_id: 792,
+    message: {
+      chat: { id: 123, type: 'private' },
+      from: { id: 456 },
+      caption: '/setsignature Jane Doe',
+      photo: [{ file_id: 'photo-small' }, { file_id: 'photo-large' }],
+    },
+  })
+
+  assert.equal(response.status, 200)
+  assert.deepEqual(events[0], {
+    id: '792',
+    name: 'telegram/signature.command',
+    data: {
+      updateId: 792,
+      chatId: 123,
+      userId: 456,
+      chatType: 'private',
+      text: '/setsignature Jane Doe',
+      command: 'setsignature',
+      argument: 'Jane Doe',
+      attachment: {
+        fileId: 'photo-large',
+        fileName: 'photo-792.jpg',
+        mimeType: 'image/jpeg',
+      },
+    },
+  })
+
+  await postWebhook({
+    update_id: 793,
+    message: {
+      chat: { id: 123, type: 'private' },
+      from: { id: 456 },
+      text: '/mysignature',
+    },
+  })
+  assert.equal(events[1].id, '793')
+  assert.equal(events[1].data.command, 'mysignature')
+
+  await postWebhook({
+    update_id: 794,
+    message: {
+      chat: { id: 123, type: 'private' },
+      from: { id: 456 },
+      text: '/deletesignature',
+    },
+  })
+  assert.equal(events[2].id, '794')
+  assert.equal(events[2].data.command, 'deletesignature')
+})
+
+test('parses signature placement only when page and position are explicit', () => {
+  assert.deepEqual(
+    parseSignatureInstructions('Sign page 2 at bottom-right'),
+    { pageNumber: 2, position: 'bottom-right' },
+  )
+  assert.equal(parseSignatureInstructions('Please sign this'), undefined)
+})
+
+test("stamps a PDF in memory with the user's image and visible metadata", async () => {
+  const document = await PDFDocument.create()
+  document.addPage([612, 792])
+  const signaturePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
+    'base64',
+  )
+
+  const stampedPdf = await stampPdfWithSignature(
+    await document.save(),
+    signaturePng,
+    {
+      pageNumber: 1,
+      position: 'bottom-right',
+      signerName: 'Test Signer',
+      timestamp: '2026-01-02T03:04:05.000Z',
+    },
+  )
+
+  assert.ok(stampedPdf.byteLength > 0)
+  assert.equal((await PDFDocument.load(stampedPdf)).getPageCount(), 1)
+})
+
+test('removes a light background, crops to ink, and bounds the processed signature', async () => {
+  const image = new Jimp({ width: 10, height: 8, color: 0xf0f0f0ff })
+  for (let y = 2; y <= 4; y += 1) {
+    for (let x = 3; x <= 6; x += 1) {
+      image.setPixelColor(0x202020ff, x, y)
+    }
+  }
+  const processed = await processSignatureImage(
+    await image.getBuffer(JimpMime.png),
+  )
+  const output = await Jimp.read(processed)
+
+  assert.equal(output.bitmap.width, 4)
+  assert.equal(output.bitmap.height, 3)
+  assert.ok(processed.byteLength <= 256 * 1024)
+})
+
+test('rejects oversized Telegram files before making a request', async (t) => {
+  configureEnv(t)
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('Oversized file must be rejected before fetch')
+  })
+  await assert.rejects(
+    downloadTelegramFile({
+      fileId: 'large-file',
+      fileName: 'large.pdf',
+      mimeType: 'application/pdf',
+      fileSize: MAX_TELEGRAM_FILE_BYTES + 1,
+    }),
+    /10 MB limit/,
+  )
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('sends an exported document as a bounded Telegram multipart upload', async (t) => {
+  configureEnv(t)
+  let uploadedForm
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    assert.equal(
+      String(input),
+      'https://api.telegram.org/bottest-telegram-token/sendDocument',
+    )
+    uploadedForm = init.body
+    return Response.json({ ok: true })
+  })
+
+  await sendTelegramDocument(123, {
+    bytes: Buffer.from('edited content'),
+    fileName: '../edited.txt',
+    mimeType: 'text/plain',
+    caption: 'Done',
+  })
+
+  assert.equal(uploadedForm.get('chat_id'), '123')
+  assert.equal(uploadedForm.get('caption'), 'Done')
+  assert.equal(uploadedForm.get('document').name, '.._edited.txt')
+  assert.equal(
+    await uploadedForm.get('document').text(),
+    'edited content',
+  )
+})
+
+test('sends a stored signature through Telegram sendPhoto', async (t) => {
+  configureEnv(t)
+  let uploadedForm
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    assert.equal(
+      String(input),
+      'https://api.telegram.org/bottest-telegram-token/sendPhoto',
+    )
+    uploadedForm = init.body
+    return Response.json({ ok: true })
+  })
+
+  await sendTelegramPhoto(123, {
+    bytes: Buffer.from('png bytes'),
+    fileName: 'signature.png',
+    caption: 'Stored signature for Jane Doe',
+  })
+
+  assert.equal(uploadedForm.get('chat_id'), '123')
+  assert.equal(uploadedForm.get('caption'), 'Stored signature for Jane Doe')
+  assert.equal(uploadedForm.get('photo').name, 'signature.png')
+})
+
+test('stores a user signature after the mocked Telegram getFile download', async (t) => {
+  configureEnv(t)
+  const uploadedImage = Buffer.from('mock image bytes')
+  const requests = []
+  const stored = []
+  const sentMessages = []
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = new URL(String(input))
+    requests.push(url.href)
+    if (url.pathname.endsWith('/getFile')) {
+      return Response.json({
+        ok: true,
+        result: { file_path: 'photos/signature.jpg', file_size: uploadedImage.length },
+      })
+    }
+    if (url.pathname.includes('/file/bot')) {
+      return new Response(uploadedImage)
+    }
+    sentMessages.push(JSON.parse(String(init.body)))
+    return Response.json({ ok: true })
+  })
+
+  const storage = {
+    setSignature: async (...args) => stored.push(args),
+    getSignature: async () => undefined,
+    getSignerName: async () => undefined,
+    deleteSignature: async () => false,
+    appendSigningLog: async () => {},
+  }
+  const step = { run: async (_id, handler) => handler() }
+
+  await runTelegramSignatureCommand(
+    {
+      updateId: 794,
+      chatId: 123,
+      userId: 456,
+      chatType: 'private',
+      command: 'setsignature',
+      argument: 'Jane Doe',
+      attachment: {
+        fileId: 'signature-photo',
+        fileName: 'signature.jpg',
+        mimeType: 'image/jpeg',
+        fileSize: uploadedImage.length,
+      },
+    },
+    step,
+    storage,
+  )
+
+  assert.deepEqual(requests, [
+    'https://api.telegram.org/bottest-telegram-token/getFile?file_id=signature-photo',
+    'https://api.telegram.org/file/bottest-telegram-token/photos/signature.jpg',
+    'https://api.telegram.org/bottest-telegram-token/sendMessage',
+  ])
+  assert.deepEqual(stored, [
+    [456, 'Jane Doe', uploadedImage, 'image/jpeg'],
+  ])
+  assert.match(sentMessages[0].text, /Your signature for Jane Doe is saved/)
+})
+
+test('Daytona signature storage isolates user paths and cleans temporary uploads', async () => {
+  const processedImage = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
+    'base64',
+  )
+  const runtime = createMockSignatureDaytona(processedImage)
+
+  await runtime.storage.setSignature(
+    456,
+    'Jane Doe',
+    Buffer.from('private original image bytes'),
+    'image/jpeg',
+  )
+  const signature = await runtime.storage.getSignature(456)
+
+  assert.equal(signature.signerName, 'Jane Doe')
+  assert.deepEqual(signature.image, processedImage)
+  assert.equal(
+    runtime.files.get(
+      `${BOT_FILES_MOUNT_PATH}/signatures/456/signature.json`,
+    ).toString(),
+    JSON.stringify({ signerName: 'Jane Doe' }),
+  )
+  assert.ok(
+    runtime.files.has(
+      `${BOT_FILES_MOUNT_PATH}/signatures/456/signature.png`,
+    ),
+  )
+  assert.equal(
+    [...runtime.files.keys()].some((path) => path.startsWith('/tmp/')),
+    false,
+  )
+  assert.equal(await runtime.storage.getSignature(789), undefined)
+
+  const deleted = await runtime.storage.deleteSignature(456)
+  assert.equal(deleted, true)
+  assert.equal(await runtime.storage.getSignature(456), undefined)
+
+  await runtime.storage.appendSigningLog({
+    userId: 456,
+    fileName: 'stamped-contract.pdf',
+    timestamp: '2026-01-02T03:04:05.000Z',
+    sha256: 'a'.repeat(64),
+  })
+  const log = runtime.files
+    .get(`${BOT_FILES_MOUNT_PATH}/signing.log`)
+    .toString()
+  assert.deepEqual(JSON.parse(log), {
+    userId: 456,
+    fileName: 'stamped-contract.pdf',
+    timestamp: '2026-01-02T03:04:05.000Z',
+    sha256: 'a'.repeat(64),
+  })
+  assert.equal(log.includes('private original image bytes'), false)
+  assert.equal(runtime.calls.disposed, 6)
+})
+
+test('my signature and delete commands use only the requesting Telegram user ID', async (t) => {
+  configureEnv(t)
+  const photoBytes = Buffer.from('processed PNG')
+  const requests = []
+  const userIds = []
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = new URL(String(input))
+    requests.push(url.pathname)
+    if (url.pathname.endsWith('/sendPhoto')) {
+      return Response.json({ ok: true })
+    }
+    return Response.json({ ok: true })
+  })
+  const storage = {
+    getSignature: async (userId) => {
+      userIds.push(userId)
+      return { image: photoBytes, signerName: 'Jane Doe' }
+    },
+    getSignerName: async () => 'Jane Doe',
+    setSignature: async () => {},
+    deleteSignature: async (userId) => {
+      userIds.push(userId)
+      return true
+    },
+    appendSigningLog: async () => {},
+  }
+  const step = { run: async (_id, handler) => handler() }
+
+  await runTelegramSignatureCommand(
+    {
+      updateId: 796,
+      chatId: 123,
+      userId: 456,
+      chatType: 'private',
+      command: 'mysignature',
+      argument: '',
+    },
+    step,
+    storage,
+  )
+  await runTelegramSignatureCommand(
+    {
+      updateId: 797,
+      chatId: 123,
+      userId: 456,
+      chatType: 'private',
+      command: 'deletesignature',
+      argument: '',
+    },
+    step,
+    storage,
+  )
+
+  assert.deepEqual(userIds, [456, 456])
+  assert.deepEqual(requests, [
+    '/bottest-telegram-token/sendPhoto',
+    '/bottest-telegram-token/sendMessage',
+  ])
+})
+
+test('Daytona export delivers only one bounded file and enforces the action cap', async () => {
+  const readyFiles = []
+  const sandbox = {
+    fs: {
+      downloadFile: async (path) => {
+        assert.equal(path, 'workspace/output/edited.pdf')
+        return Buffer.from('edited PDF')
+      },
+    },
+    computerUse: {
+      screenshot: {
+        takeCompressed: async () => ({ screenshot: 'base64-image' }),
+      },
+    },
+  }
+  const desktopTool = createDaytonaComputerTools(sandbox, (file) =>
+    readyFiles.push(file),
+  ).daytonaComputer
+
+  const output = await desktopTool.execute(
+    { action: 'export', fileName: 'edited.pdf' },
+    {},
+  )
+
+  assert.deepEqual(readyFiles, [
+    { bytes: Buffer.from('edited PDF'), fileName: 'edited.pdf' },
+  ])
+  assert.match(output.text, /Prepared edited\.pdf/)
+  for (let action = 0; action < 4; action += 1) {
+    await desktopTool.execute({ action: 'screenshot' }, {})
+  }
+  const cappedOutput = await desktopTool.execute(
+    { action: 'screenshot' },
+    {},
+  )
+  assert.match(cappedOutput.text, /action limit/)
+})
+
+test('signature confirmation stays allowlisted without a Neon pending-request table', async (t) => {
+  configureEnv(t)
+  process.env.ALLOWED_TELEGRAM_USER_IDS = '456,789'
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true }))
+  const delivered = []
+  const step = {
+    run: async (_id, handler) => handler(),
+    sendDecision: async (decision) => delivered.push(decision),
+  }
+
+  await runTelegramSignatureConfirmation(
+    {
+      updateId: 792,
+      chatId: 123,
+      userId: 456,
+      requestId: '123e4567-e89b-42d3-a456-426614174000',
+      action: 'confirm',
+    },
+    step,
+  )
+  assert.equal(delivered.length, 1)
+
+  await runTelegramSignatureConfirmation(
+    {
+      updateId: 793,
+      chatId: 123,
+      userId: 999,
+      requestId: '123e4567-e89b-42d3-a456-426614174000',
+      action: 'confirm',
+    },
+    step,
+  ).then(
+    () => assert.fail('an unauthorized user must not confirm a signature'),
+    (error) => assert.match(error.message, /not authorized/),
+  )
+  assert.equal(delivered.length, 1)
+})
+
+test('signing uses only the requester signature and keeps /confirm user-bound', async (t) => {
+  configureEnv(t)
+  const document = await PDFDocument.create()
+  document.addPage([612, 792])
+  const pdfBytes = Buffer.from(await document.save())
+  const signaturePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
+    'base64',
+  )
+  const sentMessages = []
+  let uploadedPdf
+  let waitOptions
+  const fetchedFiles = []
+  const { events } = mockInngestSend(t)
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = new URL(String(input))
+    if (url.pathname.endsWith('/getFile')) {
+      fetchedFiles.push(url.searchParams.get('file_id'))
+      return Response.json({
+        ok: true,
+        result: { file_path: 'documents/contract.pdf', file_size: pdfBytes.length },
+      })
+    }
+    if (url.pathname.includes('/file/bot')) {
+      return new Response(pdfBytes)
+    }
+    if (url.pathname.endsWith('/sendMessage')) {
+      sentMessages.push(JSON.parse(String(init.body)))
+      return Response.json({ ok: true })
+    }
+    assert.ok(url.pathname.endsWith('/sendDocument'))
+    uploadedPdf = init.body
+    return Response.json({ ok: true })
+  })
+
+  const storageUsers = []
+  const storage = {
+    getSignerName: async (userId) => {
+      storageUsers.push(userId)
+      return 'Jane Doe'
+    },
+    getSignature: async (userId) => {
+      storageUsers.push(userId)
+      return { image: signaturePng, signerName: 'Jane Doe' }
+    },
+    setSignature: async () => {},
+    deleteSignature: async () => true,
+    appendSigningLog: async () => {},
+  }
+  const requestId = '123e4567-e89b-42d3-a456-426614174000'
+  const step = {
+    run: async (_id, handler) => handler(),
+    waitForEvent: async (_id, options) => {
+      waitOptions = options
+      return {
+        data: {
+          updateId: 795,
+          chatId: 123,
+          userId: 456,
+          requestId,
+          action: 'confirm',
+        },
+      }
+    },
+  }
+
+  await runTelegramSignatureRequest(
+    {
+      updateId: 791,
+      chatId: 123,
+      userId: 456,
+      chatType: 'private',
+      text: 'Sign page 1 at bottom-right',
+      requestId,
+      attachment: {
+        fileId: 'private-contract',
+        fileName: 'contract.pdf',
+        mimeType: 'application/pdf',
+        fileSize: pdfBytes.length,
+      },
+    },
+    step,
+    storage,
+  )
+
+  assert.deepEqual(storageUsers, [456, 456])
+  assert.deepEqual(fetchedFiles, ['private-contract', 'private-contract'])
+  assert.match(waitOptions.if, /async\.data\.userId == event\.data\.userId/)
+  assert.match(waitOptions.if, /async\.data\.chatId == event\.data\.chatId/)
+  assert.match(sentMessages[0].text, /contract\.pdf, page 1, bottom-right/)
+  assert.match(sentMessages[0].text, /Jane Doe/)
+  assert.equal(uploadedPdf.get('document').name, 'stamped-contract.pdf')
+  assert.equal(
+    (await PDFDocument.load(
+      Buffer.from(await uploadedPdf.get('document').arrayBuffer()),
+    )).getPageCount(),
+    1,
+  )
+  assert.equal(events.length, 1)
+  assert.equal(events[0].name, 'telegram/signature.logged')
+  assert.deepEqual(events[0].data, {
+    updateId: 791,
+    userId: 456,
+    fileName: 'stamped-contract.pdf',
+    timestamp: events[0].data.timestamp,
+    sha256: events[0].data.sha256,
+  })
+  assert.match(events[0].data.sha256, /^[a-f0-9]{64}$/)
+  assert.equal(JSON.stringify(events[0].data).includes(pdfBytes.toString()), false)
+})
+
+test('signing audit entries contain metadata and the output SHA-256 only', async (t) => {
+  configureEnv(t)
+  const entries = []
+  const storage = {
+    getSignerName: async () => undefined,
+    getSignature: async () => undefined,
+    setSignature: async () => {},
+    deleteSignature: async () => false,
+    appendSigningLog: async (entry) => entries.push(entry),
+  }
+
+  await runTelegramSignatureLog(
+    {
+      updateId: 798,
+      userId: 456,
+      fileName: 'stamped-contract.pdf',
+      timestamp: '2026-01-02T03:04:05.000Z',
+      sha256: 'b'.repeat(64),
+    },
+    { run: async (_id, handler) => handler() },
+    storage,
+  )
+
+  assert.deepEqual(entries, [
+    {
+      userId: 456,
+      fileName: 'stamped-contract.pdf',
+      timestamp: '2026-01-02T03:04:05.000Z',
+      sha256: 'b'.repeat(64),
+    },
+  ])
 })
 
 test('returns a retryable error when Inngest cannot accept the event', async (t) => {
@@ -272,7 +1032,7 @@ test('generates and sends a Gemini reply in durable steps', async (t) => {
   const { calls, step } = makeStep()
 
   await runTelegramReply(
-    { updateId: 123456, chatId: 123, text: 'Original user message' },
+    telegramEvent(),
     step,
   )
 
@@ -311,7 +1071,7 @@ test('loads chronological history and trims oldest messages to the character bud
   const { step } = makeStep()
 
   await runTelegramReply(
-    { updateId: 123456, chatId: 123, text: 'Original user message' },
+    telegramEvent(),
     step,
   )
 
@@ -331,7 +1091,7 @@ test('does not call Gemini when the Telegram bot token is missing', async (t) =>
 
   await assert.rejects(
     runTelegramReply(
-      { updateId: 123456, chatId: 123, text: 'Original user message' },
+      telegramEvent(),
       step,
     ),
     /TELEGRAM_BOT_TOKEN is not configured/,
@@ -350,7 +1110,7 @@ test('uses GEMINI_MODEL when configured for the Inngest function', async (t) => 
   const { step } = makeStep()
 
   await runTelegramReply(
-    { updateId: 123456, chatId: 123, text: 'Original user message' },
+    telegramEvent(),
     step,
   )
 
@@ -376,7 +1136,7 @@ test('sends a friendly fallback when the Google API key is missing', async (t) =
   const { step } = makeStep()
 
   await runTelegramReply(
-    { updateId: 123456, chatId: 123, text: 'Original user message' },
+    telegramEvent(),
     step,
   )
 
@@ -431,7 +1191,7 @@ for (const [statusCode, status, expectedReply] of [
     const { step } = makeStep()
 
     await runTelegramReply(
-      { updateId: 123456, chatId: 123, text: 'Original user message' },
+      telegramEvent(),
       step,
     )
 
@@ -466,7 +1226,7 @@ test('clears only that chat history for /reset and confirms in Telegram', async 
   const { calls, step } = makeStep()
 
   await runTelegramReply(
-    { updateId: 123456, chatId: 123, text: '/reset' },
+    telegramEvent('/reset'),
     step,
   )
 
@@ -500,7 +1260,7 @@ test('does not save a turn when Telegram fails to send the generated reply', asy
 
   await assert.rejects(
     runTelegramReply(
-      { updateId: 123456, chatId: 123, text: 'Original user message' },
+      telegramEvent(),
       step,
     ),
     /Telegram sendMessage failed with status 500/,

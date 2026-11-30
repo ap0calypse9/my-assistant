@@ -1,0 +1,148 @@
+import { readFile, writeFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { resolve } from 'node:path'
+import { Jimp, JimpMime } from 'jimp'
+
+export const MAX_SIGNATURE_IMAGE_PIXELS = 20_000_000
+export const MAX_SIGNATURE_IMAGE_BYTES = 256 * 1024
+
+export class InvalidSignatureImageError extends Error {}
+
+const scaleDownToFit = (
+  image: Awaited<ReturnType<typeof Jimp.read>>,
+  maxWidth: number,
+  maxHeight: number,
+) => {
+  const scale = Math.min(
+    1,
+    maxWidth / image.bitmap.width,
+    maxHeight / image.bitmap.height,
+  )
+  if (scale < 1) {
+    image.resize({
+      w: Math.max(1, Math.floor(image.bitmap.width * scale)),
+      h: Math.max(1, Math.floor(image.bitmap.height * scale)),
+    })
+  }
+}
+
+export const processSignatureImage = async (
+  input: Uint8Array,
+): Promise<Buffer> => {
+  let image: Awaited<ReturnType<typeof Jimp.read>>
+  try {
+    image = await Jimp.read(input, {
+      'image/bmp': {
+        maxResolutionInMP: MAX_SIGNATURE_IMAGE_PIXELS / 1_000_000,
+      },
+      'image/gif': {
+        maxResolutionInMP: MAX_SIGNATURE_IMAGE_PIXELS / 1_000_000,
+      },
+      'image/jpeg': {
+        maxResolutionInMP: MAX_SIGNATURE_IMAGE_PIXELS / 1_000_000,
+      },
+      'image/png': {
+        maxResolutionInMP: MAX_SIGNATURE_IMAGE_PIXELS / 1_000_000,
+      },
+      'image/tiff': {
+        maxResolutionInMP: MAX_SIGNATURE_IMAGE_PIXELS / 1_000_000,
+      },
+    })
+  } catch {
+    throw new InvalidSignatureImageError(
+      'The image could not be decoded. Send a supported image with visible ink.',
+    )
+  }
+
+  const { width, height, data } = image.bitmap
+  if (
+    width < 1 ||
+    height < 1 ||
+    width * height > MAX_SIGNATURE_IMAGE_PIXELS
+  ) {
+    throw new InvalidSignatureImageError(
+      'The image dimensions are too large to process.',
+    )
+  }
+
+  let minX = width
+  let minY = height
+  let maxX = -1
+  let maxY = -1
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const offset = (y * width + x) * 4
+      const red = data[offset]
+      const green = data[offset + 1]
+      const blue = data[offset + 2]
+      const existingAlpha = data[offset + 3]
+      const brightness = red * 0.299 + green * 0.587 + blue * 0.114
+      const backgroundOpacity =
+        brightness <= 170
+          ? 255
+          : brightness >= 238
+            ? 0
+            : Math.round(((238 - brightness) / 68) * 255)
+      const alpha = Math.round((existingAlpha * backgroundOpacity) / 255)
+      data[offset + 3] = alpha
+
+      if (alpha > 8) {
+        minX = Math.min(minX, x)
+        minY = Math.min(minY, y)
+        maxX = Math.max(maxX, x)
+        maxY = Math.max(maxY, y)
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    throw new InvalidSignatureImageError(
+      'No visible signature marks were found in the image.',
+    )
+  }
+
+  image.crop({
+    x: minX,
+    y: minY,
+    w: maxX - minX + 1,
+    h: maxY - minY + 1,
+  })
+  scaleDownToFit(image, 1200, 400)
+
+  let output = await image.getBuffer(JimpMime.png)
+  if (output.byteLength > MAX_SIGNATURE_IMAGE_BYTES) {
+    scaleDownToFit(image, 800, 267)
+    output = await image.getBuffer(JimpMime.png)
+  }
+  if (output.byteLength > MAX_SIGNATURE_IMAGE_BYTES) {
+    throw new InvalidSignatureImageError(
+      'The processed signature is too large. Send a simpler image.',
+    )
+  }
+
+  return output
+}
+
+const runWorker = async () => {
+  const [inputPath, outputPath] = process.argv.slice(2)
+  if (!inputPath || !outputPath) {
+    throw new Error('The image processor requires input and output paths')
+  }
+  const output = await processSignatureImage(await readFile(inputPath))
+  await writeFile(outputPath, output, { mode: 0o600 })
+}
+
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  runWorker().catch((error: unknown) => {
+    console.error(
+      error instanceof InvalidSignatureImageError
+        ? error.message
+        : 'Signature image processing failed.',
+    )
+    process.exitCode = 1
+  })
+}
