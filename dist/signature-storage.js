@@ -12,7 +12,22 @@ export class UnsupportedSignatureImageError extends Error {
 export class SignatureUploadTooLargeError extends Error {
 }
 export class SignatureProcessingError extends Error {
+    reason;
+    constructor(message, reason = 'processor-failed', options) {
+        super(message, options);
+        this.reason = reason;
+    }
 }
+const signatureProcessingFailureReasons = [
+    'decode-failed',
+    'dimensions-too-large',
+    'no-visible-ink',
+    'output-too-large',
+];
+const getWorkerFailureReason = (output) => {
+    const reason = output.match(/^SIGNATURE_IMAGE_ERROR:([a-z-]+)$/m)?.[1];
+    return signatureProcessingFailureReasons.find((knownReason) => knownReason === reason) ?? 'processor-failed';
+};
 const SIGNING_LOG_PATH = `${BOT_FILES_MOUNT_PATH}/signing.log`;
 const SIGNATURE_IMAGE_PATH = `${BOT_FILES_MOUNT_PATH}/signature.png`;
 const SIGNATURE_METADATA_PATH = `${BOT_FILES_MOUNT_PATH}/signature.json`;
@@ -209,14 +224,25 @@ export const createSignatureStorage = (options = {}) => {
                     await uploadFile(sandbox, workerPath, workerScript);
                     const result = await sandbox.process.executeCommand(`node ${workerPath} ${inputPath} ${outputPath}`, undefined, undefined, 30);
                     if (result.exitCode !== 0) {
-                        throw new SignatureProcessingError('The image could not be processed. Send a supported image with visible ink.');
+                        const reason = getWorkerFailureReason(typeof result.result === 'string' ? result.result : '');
+                        console.error('Signature image processing rejected', {
+                            reason,
+                            mimeType: mimeType.toLowerCase(),
+                            byteCount: imageBytes.byteLength,
+                        });
+                        throw new SignatureProcessingError('The image could not be processed. Send a supported image with visible ink.', reason);
                     }
                     const processedImage = Buffer.from(await sandbox.fs.downloadFile(outputPath));
                     try {
                         requirePng(processedImage);
                     }
                     catch (error) {
-                        throw new SignatureProcessingError('The image processor returned an invalid signature image.', { cause: error });
+                        console.error('Signature image processing rejected', {
+                            reason: 'invalid-output',
+                            mimeType: mimeType.toLowerCase(),
+                            byteCount: imageBytes.byteLength,
+                        });
+                        throw new SignatureProcessingError('The image processor returned an invalid signature image.', 'invalid-output', { cause: error });
                     }
                     await uploadFile(sandbox, SIGNATURE_IMAGE_PATH, processedImage);
                     await uploadFile(sandbox, SIGNATURE_METADATA_PATH, JSON.stringify({ signerName }));

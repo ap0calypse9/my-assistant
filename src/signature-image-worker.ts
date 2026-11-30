@@ -6,7 +6,18 @@ import { Jimp, JimpMime } from 'jimp'
 export const MAX_SIGNATURE_IMAGE_PIXELS = 20_000_000
 export const MAX_SIGNATURE_IMAGE_BYTES = 256 * 1024
 
-export class InvalidSignatureImageError extends Error {}
+export class InvalidSignatureImageError extends Error {
+  constructor(
+    message: string,
+    readonly reason:
+      | 'decode-failed'
+      | 'dimensions-too-large'
+      | 'no-visible-ink'
+      | 'output-too-large',
+  ) {
+    super(message)
+  }
+}
 
 const scaleDownToFit = (
   image: Awaited<ReturnType<typeof Jimp.read>>,
@@ -51,6 +62,7 @@ export const processSignatureImage = async (
   } catch {
     throw new InvalidSignatureImageError(
       'The image could not be decoded. Send a supported image with visible ink.',
+      'decode-failed',
     )
   }
 
@@ -62,6 +74,7 @@ export const processSignatureImage = async (
   ) {
     throw new InvalidSignatureImageError(
       'The image dimensions are too large to process.',
+      'dimensions-too-large',
     )
   }
 
@@ -99,6 +112,7 @@ export const processSignatureImage = async (
   if (maxX < minX || maxY < minY) {
     throw new InvalidSignatureImageError(
       'No visible signature marks were found in the image.',
+      'no-visible-ink',
     )
   }
 
@@ -118,6 +132,7 @@ export const processSignatureImage = async (
   if (output.byteLength > MAX_SIGNATURE_IMAGE_BYTES) {
     throw new InvalidSignatureImageError(
       'The processed signature is too large. Send a simpler image.',
+      'output-too-large',
     )
   }
 
@@ -138,6 +153,11 @@ if (
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   runWorker().catch((error: unknown) => {
+    const reason =
+      error instanceof InvalidSignatureImageError
+        ? error.reason
+        : 'processor-failed'
+    process.stdout.write(`SIGNATURE_IMAGE_ERROR:${reason}\n`)
     console.error(
       error instanceof InvalidSignatureImageError
         ? error.message

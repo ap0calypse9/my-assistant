@@ -5,6 +5,11 @@ import { Jimp, JimpMime } from 'jimp';
 export const MAX_SIGNATURE_IMAGE_PIXELS = 20_000_000;
 export const MAX_SIGNATURE_IMAGE_BYTES = 256 * 1024;
 export class InvalidSignatureImageError extends Error {
+    reason;
+    constructor(message, reason) {
+        super(message);
+        this.reason = reason;
+    }
 }
 const scaleDownToFit = (image, maxWidth, maxHeight) => {
     const scale = Math.min(1, maxWidth / image.bitmap.width, maxHeight / image.bitmap.height);
@@ -37,13 +42,13 @@ export const processSignatureImage = async (input) => {
         });
     }
     catch {
-        throw new InvalidSignatureImageError('The image could not be decoded. Send a supported image with visible ink.');
+        throw new InvalidSignatureImageError('The image could not be decoded. Send a supported image with visible ink.', 'decode-failed');
     }
     const { width, height, data } = image.bitmap;
     if (width < 1 ||
         height < 1 ||
         width * height > MAX_SIGNATURE_IMAGE_PIXELS) {
-        throw new InvalidSignatureImageError('The image dimensions are too large to process.');
+        throw new InvalidSignatureImageError('The image dimensions are too large to process.', 'dimensions-too-large');
     }
     let minX = width;
     let minY = height;
@@ -73,7 +78,7 @@ export const processSignatureImage = async (input) => {
         }
     }
     if (maxX < minX || maxY < minY) {
-        throw new InvalidSignatureImageError('No visible signature marks were found in the image.');
+        throw new InvalidSignatureImageError('No visible signature marks were found in the image.', 'no-visible-ink');
     }
     image.crop({
         x: minX,
@@ -88,7 +93,7 @@ export const processSignatureImage = async (input) => {
         output = await image.getBuffer(JimpMime.png);
     }
     if (output.byteLength > MAX_SIGNATURE_IMAGE_BYTES) {
-        throw new InvalidSignatureImageError('The processed signature is too large. Send a simpler image.');
+        throw new InvalidSignatureImageError('The processed signature is too large. Send a simpler image.', 'output-too-large');
     }
     return output;
 };
@@ -103,6 +108,10 @@ const runWorker = async () => {
 if (process.argv[1] &&
     resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     runWorker().catch((error) => {
+        const reason = error instanceof InvalidSignatureImageError
+            ? error.reason
+            : 'processor-failed';
+        process.stdout.write(`SIGNATURE_IMAGE_ERROR:${reason}\n`);
         console.error(error instanceof InvalidSignatureImageError
             ? error.message
             : 'Signature image processing failed.');

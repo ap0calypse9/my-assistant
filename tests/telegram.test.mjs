@@ -27,7 +27,10 @@ import {
   BOT_FILES_VOLUME_NAME,
   createSignatureStorage,
 } from '../src/signature-storage.ts'
-import { processSignatureImage } from '../src/signature-image-worker.ts'
+import {
+  InvalidSignatureImageError,
+  processSignatureImage,
+} from '../src/signature-image-worker.ts'
 import app from '../src/app.ts'
 
 const defaultModel = 'gemini-3.5-flash-lite'
@@ -164,7 +167,10 @@ const makeStep = () => {
   return { calls, step }
 }
 
-const createMockSignatureDaytona = (processedImage) => {
+const createMockSignatureDaytona = (
+  processedImage,
+  commandResult = { exitCode: 0, result: '' },
+) => {
   const calls = { commands: [], disposed: 0, uploadedPaths: [], subpaths: [] }
   const files = new Map()
   const directories = new Set([BOT_FILES_MOUNT_PATH])
@@ -224,7 +230,7 @@ const createMockSignatureDaytona = (processedImage) => {
             assert.equal(binary, 'node')
             assert.ok(files.has(resolvePath(inputPath)))
             files.set(resolvePath(outputPath), Buffer.from(processedImage))
-            return { exitCode: 0, output: '' }
+            return commandResult
           },
         },
       },
@@ -549,6 +555,15 @@ test('removes a light background, crops to ink, and bounds the processed signatu
   assert.ok(processed.byteLength <= 256 * 1024)
 })
 
+test('reports malformed signature images with a safe diagnostic reason', async () => {
+  await assert.rejects(
+    processSignatureImage(Buffer.from('not an image')),
+    (error) =>
+      error instanceof InvalidSignatureImageError &&
+      error.reason === 'decode-failed',
+  )
+})
+
 test('rejects oversized Telegram files before making a request', async (t) => {
   configureEnv(t)
   const fetch = t.mock.method(globalThis, 'fetch', async () => {
@@ -741,6 +756,40 @@ test('Daytona signature storage isolates user paths and cleans temporary uploads
     'users/456',
     undefined,
   ])
+})
+
+test('signature processor diagnostics omit image contents', async (t) => {
+  const runtime = createMockSignatureDaytona(
+    Buffer.alloc(0),
+    {
+      exitCode: 1,
+      result: 'SIGNATURE_IMAGE_ERROR:no-visible-ink\n',
+    },
+  )
+  const logged = []
+  t.mock.method(console, 'error', (...args) => logged.push(args))
+  const originalBytes = Buffer.from('private signature image bytes')
+
+  await assert.rejects(
+    runtime.storage.setSignature(456, 'Jane Doe', originalBytes, 'image/jpeg'),
+    /could not be processed/,
+  )
+
+  assert.deepEqual(logged, [
+    [
+      'Signature image processing rejected',
+      {
+        reason: 'no-visible-ink',
+        mimeType: 'image/jpeg',
+        byteCount: originalBytes.byteLength,
+      },
+    ],
+  ])
+  assert.equal(JSON.stringify(logged).includes(originalBytes.toString()), false)
+  assert.equal(
+    [...runtime.files.keys()].some((path) => path.startsWith('/tmp/')),
+    false,
+  )
 })
 
 test('creates ephemeral v0 sandboxes using the named volume, user subpath, and target env', async (t) => {
