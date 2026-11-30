@@ -2,11 +2,11 @@
   "name": "my-assistant",
   "type": "module",
   "scripts": {
-    "dev": "esbuild src/signature-image-worker.ts --bundle --platform=node --format=esm --outfile=dist/signature-image-worker.mjs --minify && INNGEST_DEV=1 node --env-file-if-exists=.env ./node_modules/tsx/dist/cli.mjs watch src/index.ts",
+    "dev": "esbuild src/signature-image-worker.ts --bundle --platform=node --format=cjs --outfile=dist/signature-image-worker.cjs --minify && INNGEST_DEV=1 node --env-file-if-exists=.env ./node_modules/tsx/dist/cli.mjs watch src/index.ts",
     "inngest:dev": "npx --ignore-scripts=false inngest-cli@latest dev --no-discovery -u http://localhost:3000/api/inngest",
     "daytona:hello-world": "node --env-file-if-exists=.env --import tsx src/daytona-hello-world.ts",
     "db:migrate:telegram-history": "node --env-file-if-exists=.env scripts/migrate-telegram-history.mjs",
-    "build": "tsc && esbuild src/signature-image-worker.ts --bundle --platform=node --format=esm --outfile=dist/signature-image-worker.mjs --minify",
+    "build": "tsc && esbuild src/signature-image-worker.ts --bundle --platform=node --format=cjs --outfile=dist/signature-image-worker.cjs --minify",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "test": "node --import tsx --test"
   },

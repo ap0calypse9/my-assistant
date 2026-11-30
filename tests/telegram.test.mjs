@@ -228,6 +228,7 @@ const createMockSignatureDaytona = (
             const [binary, _worker, inputPath, outputPath] =
               command.split(' ')
             assert.equal(binary, 'node')
+            assert.ok(_worker.endsWith('/processor.cjs'))
             assert.ok(files.has(resolvePath(inputPath)))
             files.set(resolvePath(outputPath), Buffer.from(processedImage))
             return commandResult

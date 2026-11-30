@@ -1,6 +1,4 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
 import { Jimp, JimpMime } from 'jimp';
 export const MAX_SIGNATURE_IMAGE_PIXELS = 20_000_000;
 export const MAX_SIGNATURE_IMAGE_BYTES = 256 * 1024;
@@ -146,8 +144,10 @@ const runWorker = async () => {
     workerStage = 'write-output';
     await writeFile(outputPath, output, { mode: 0o600 });
 };
-if (process.argv[1] &&
-    resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const workerScriptName = process.argv[1]?.split(/[\\/]/).at(-1);
+if (workerScriptName === 'signature-image-worker.ts' ||
+    workerScriptName === 'signature-image-worker.cjs' ||
+    workerScriptName === 'processor.cjs') {
     runWorker().catch((error) => {
         const reason = error instanceof InvalidSignatureImageError
             ? error.reason

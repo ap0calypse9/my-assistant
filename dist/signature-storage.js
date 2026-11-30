@@ -116,8 +116,8 @@ const createDaytonaSignatureSandbox = (createClient = () => new Daytona()) => as
 };
 const loadWorkerScript = async () => {
     const candidates = [
-        new URL('./signature-image-worker.mjs', import.meta.url),
-        new URL('../dist/signature-image-worker.mjs', import.meta.url),
+        new URL('./signature-image-worker.cjs', import.meta.url),
+        new URL('../dist/signature-image-worker.cjs', import.meta.url),
     ];
     let lastError;
     for (const candidate of candidates) {
@@ -238,7 +238,7 @@ export const createSignatureStorage = (options = {}) => {
                 const workerScript = await readProcessor();
                 const temporaryDirectory = `/tmp/telegram-signature-${randomUUID()}`;
                 const inputPath = `${temporaryDirectory}/original.${extension}`;
-                const workerPath = `${temporaryDirectory}/processor.mjs`;
+                const workerPath = `${temporaryDirectory}/processor.cjs`;
                 const outputPath = `${temporaryDirectory}/signature.png`;
                 await sandbox.fs.createFolder(temporaryDirectory, '700');
                 try {
