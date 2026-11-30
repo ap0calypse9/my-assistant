@@ -83,20 +83,13 @@ const isSignatureTarget = (value: unknown): value is SignatureTarget => {
     !Number.isFinite(value.x) ||
     typeof value.y !== 'number' ||
     !Number.isFinite(value.y) ||
-    typeof value.percentX !== 'number' ||
-    !Number.isFinite(value.percentX) ||
-    typeof value.percentY !== 'number' ||
-    !Number.isFinite(value.percentY)
+    typeof value.fieldWidth !== 'number' ||
+    !Number.isFinite(value.fieldWidth) ||
+    typeof value.label !== 'string'
   ) {
     return false
   }
-  if (value.kind === 'point') return true
-  return (
-    value.kind === 'field' &&
-    typeof value.fieldWidth === 'number' &&
-    Number.isFinite(value.fieldWidth) &&
-    typeof value.label === 'string'
-  )
+  return true
 }
 
 const isSignatureRequest = (value: unknown): value is SignatureRequestData =>
@@ -173,7 +166,7 @@ const isSignatureLogEntry = (value: unknown): value is TelegramSignatureLogEntry
 const replyWithSignatureInstructions = (chatId: number | string) =>
   sendTelegramMessage(
     chatId,
-    'Please resend the PDF with a caption like “Sign page 2” to detect a labeled signature line. If no single line can be detected, use “Sign page 2 at x=50%, y=25%” (percentages from the page’s top-left; the point is the image center, from 15% to 85%). To place the image at a page corner instead, say “Sign page 2 at bottom-right corner”.',
+    'Please resend the PDF with a caption like “Sign page 2” to detect a signature line. If no clear line is found, the bot uses the position in your caption (or bottom-right by default). To always use a corner, say “Sign page 2 at bottom-right corner”.',
   )
 
 const replyWithSignatureUsage = (chatId: number | string) =>
@@ -411,13 +404,7 @@ export const runTelegramSignatureRequest = async (
         instructions.placement === 'corner' ||
         instructions.pageNumber > pageCount
           ? undefined
-          : await resolveSignatureTarget(
-              pdfBytes,
-              instructions.pageNumber,
-              instructions.placement === 'point'
-                ? instructions.coordinates
-                : undefined,
-            )
+          : await resolveSignatureTarget(pdfBytes, instructions.pageNumber)
       return { pageCount, target: target ?? null }
     })
     if (
@@ -449,27 +436,13 @@ export const runTelegramSignatureRequest = async (
     return
   }
 
-  if (instructions.placement === 'auto' && !target) {
-    await step.run('request-manual-signature-point', () =>
-      sendTelegramMessage(
-        data.chatId,
-        `I could not identify one clear labeled signature line on page ${instructions.pageNumber}. Please resend the PDF with a caption like “Sign page ${instructions.pageNumber} at x=50%, y=25%”. The coordinates are percentages from the page’s top-left and mark the center of the signature image (15% to 85%).`,
-      ),
-    )
-    return
-  }
-
-  if (instructions.placement === 'point' && target?.kind !== 'point') {
-    throw new Error('The requested signature point could not be resolved')
-  }
-
   const metadataPosition = instructions.position ?? 'bottom-right'
   const placementDescription =
-    target?.kind === 'field'
-      ? `the detected “${target.label}” signature line (approximately x=${Math.round(target.percentX)}%, y=${Math.round(target.percentY)}% from the page’s top-left)`
-      : target?.kind === 'point'
-        ? `the requested point (x=${target.percentX}%, y=${target.percentY}% from the page’s top-left; image center)`
-        : `${metadataPosition} corner`
+    target
+      ? `the detected “${target.label}” signature line`
+      : instructions.placement === 'corner'
+        ? `${metadataPosition} corner`
+        : `${metadataPosition} corner (no signature line detected; using the caption/default fallback)`
 
   await step.run('send-signature-confirmation-request', () =>
     sendTelegramMessage(

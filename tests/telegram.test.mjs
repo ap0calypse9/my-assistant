@@ -509,7 +509,7 @@ test('routes signature management commands with update_id deduplication', async 
   assert.equal(events[2].data.command, 'deletesignature')
 })
 
-test('parses automatic, explicit corner, and coordinate signature placement', () => {
+test('parses automatic placement and an explicit corner override', () => {
   assert.deepEqual(
     parseSignatureInstructions('Sign page 2 at bottom-right'),
     { pageNumber: 2, placement: 'auto', position: 'bottom-right' },
@@ -518,25 +518,17 @@ test('parses automatic, explicit corner, and coordinate signature placement', ()
     parseSignatureInstructions('Sign page 2 at bottom-right corner'),
     { pageNumber: 2, placement: 'corner', position: 'bottom-right' },
   )
-  assert.deepEqual(
-    parseSignatureInstructions('Sign page 2 at x=52%, y=25%'),
-    {
-      pageNumber: 2,
-      placement: 'point',
-      coordinates: { x: 52, y: 25 },
-    },
-  )
   assert.equal(parseSignatureInstructions('Please sign this'), undefined)
-  assert.equal(
-    parseSignatureInstructions('Sign page 2 at x=99%, y=25%'),
-    undefined,
-  )
 })
 
 test('detects a unique labeled signature line and declines ambiguous PDFs', async () => {
   const document = await PDFDocument.create()
   const page = document.addPage([612, 792])
-  page.drawText('Signature', { x: 72, y: 560, size: 10 })
+  page.drawText('PARTY A - AUTHORIZED SIGNATURE', {
+    x: 72,
+    y: 560,
+    size: 10,
+  })
   page.drawLine({
     start: { x: 72, y: 580 },
     end: { x: 230, y: 580 },
@@ -547,18 +539,10 @@ test('detects a unique labeled signature line and declines ambiguous PDFs', asyn
     await document.save(),
     1,
   )
-  assert.equal(target?.kind, 'field')
+  assert.ok(target)
   assert.equal(target?.x, 151)
   assert.equal(target?.y, 580)
   assert.equal(target?.label, 'Signature')
-  const point = await resolveSignatureTarget(
-    await document.save(),
-    1,
-    { x: 52, y: 25 },
-  )
-  assert.equal(point?.kind, 'point')
-  assert.equal(point?.percentX, 52)
-  assert.equal(point?.percentY, 25)
 
   const ambiguous = await PDFDocument.create()
   ambiguous.addPage([612, 792])
@@ -568,7 +552,7 @@ test('detects a unique labeled signature line and declines ambiguous PDFs', asyn
   )
 })
 
-test('asks for a page-relative point instead of guessing when no field is found', async (t) => {
+test('uses the requested corner fallback when automatic field detection fails', async (t) => {
   configureEnv(t)
   const document = await PDFDocument.create()
   document.addPage([612, 792])
@@ -620,12 +604,12 @@ test('asks for a page-relative point instead of guessing when no field is found'
     },
   )
 
-  assert.equal(waitedForConfirmation, false)
+  assert.equal(waitedForConfirmation, true)
   assert.match(
     sentMessages[0].text,
-    /could not identify one clear labeled signature line/,
+    /no signature line detected; using the caption\/default fallback/,
   )
-  assert.match(sentMessages[0].text, /x=50%, y=25%/)
+  assert.match(sentMessages[0].text, /bottom-right corner/)
 })
 
 test("stamps a PDF in memory with the user's image and visible metadata", async () => {

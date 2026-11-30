@@ -72,63 +72,75 @@ const extractHorizontalLines = (operations, argumentsList) => {
         if (!Array.isArray(operationArguments))
             continue;
         const coordinates = readNumericValues(operationArguments[2]);
-        if (!coordinates || coordinates.length !== 4)
-            continue;
-        const [startX, startY, endX, endY] = coordinates;
-        if (startX === undefined ||
-            startY === undefined ||
-            endX === undefined ||
-            endY === undefined ||
-            Math.abs(startY - endY) > 1 ||
-            Math.abs(endX - startX) < 50) {
+        if (!coordinates ||
+            coordinates.length < 4 ||
+            coordinates.length % 2 !== 0) {
             continue;
         }
-        lines.push({
-            x1: Math.min(startX, endX),
-            x2: Math.max(startX, endX),
-            y: (startY + endY) / 2,
-        });
+        for (let pointIndex = 0; pointIndex + 3 < coordinates.length; pointIndex += 2) {
+            const startX = coordinates[pointIndex];
+            const startY = coordinates[pointIndex + 1];
+            const endX = coordinates[pointIndex + 2];
+            const endY = coordinates[pointIndex + 3];
+            if (startX === undefined ||
+                startY === undefined ||
+                endX === undefined ||
+                endY === undefined ||
+                Math.abs(startY - endY) > 1 ||
+                Math.abs(endX - startX) < 50) {
+                continue;
+            }
+            lines.push({
+                x1: Math.min(startX, endX),
+                x2: Math.max(startX, endX),
+                y: (startY + endY) / 2,
+            });
+        }
     }
     return lines;
 };
 const findSignatureField = (textItems, lines) => {
-    const labels = textItems.filter((item) => /^signature\s*:?\s*$/i.test(item.str.trim()));
-    if (labels.length !== 1)
-        return undefined;
-    const label = labels[0];
-    if (!label)
-        return undefined;
-    const labelX = label.transform[4];
-    const labelY = label.transform[5];
-    if (labelX === undefined || labelY === undefined)
-        return undefined;
-    const labelRight = labelX + label.width;
-    const candidates = lines
-        .filter((line) => {
-        const verticalDistance = line.y - labelY;
-        const startsAtLabel = Math.abs(line.x1 - labelX) <= 20;
-        const startsAfterLabel = line.x1 >= labelRight - 8 && line.x1 <= labelRight + 24;
-        return (verticalDistance >= Math.max(2, label.height * 0.25) &&
-            verticalDistance <= 80 &&
-            line.x2 > labelRight + 20 &&
-            (startsAtLabel || startsAfterLabel));
-    })
-        .sort((left, right) => left.y - right.y);
-    const uniqueCandidates = candidates.filter((line, index) => !candidates
+    const labels = textItems.filter((item) => /\bsignature\b/i.test(item.str.trim()));
+    const matches = [];
+    for (const label of labels) {
+        const labelX = label.transform[4];
+        const labelY = label.transform[5];
+        if (labelX === undefined || labelY === undefined)
+            continue;
+        const labelRight = labelX + label.width;
+        const nearbyLines = lines
+            .filter((line) => {
+            const distance = Math.abs(line.y - labelY);
+            const overlapsLabel = line.x1 <= labelRight + 20 && line.x2 >= labelX - 20;
+            return distance <= 80 && overlapsLabel && line.x2 - line.x1 >= 50;
+        })
+            .sort((left, right) => Math.abs(left.y - labelY) - Math.abs(right.y - labelY));
+        const line = nearbyLines[0];
+        if (!line)
+            continue;
+        const nextLine = nearbyLines[1];
+        if (nextLine &&
+            Math.abs(Math.abs(nextLine.y - labelY) - Math.abs(line.y - labelY)) < 2) {
+            continue;
+        }
+        matches.push({ label, line });
+    }
+    const uniqueMatches = matches.filter((match, index) => !matches
         .slice(0, index)
-        .some((other) => Math.abs(other.y - line.y) <= 1 &&
-        Math.abs(other.x1 - line.x1) <= 1 &&
-        Math.abs(other.x2 - line.x2) <= 1));
-    if (uniqueCandidates.length !== 1)
+        .some((other) => Math.abs(other.line.y - match.line.y) <= 1 &&
+        Math.abs(other.line.x1 - match.line.x1) <= 1 &&
+        Math.abs(other.line.x2 - match.line.x2) <= 1));
+    if (uniqueMatches.length !== 1)
         return undefined;
-    const line = uniqueCandidates[0];
-    if (!line)
+    const match = uniqueMatches[0];
+    if (!match)
         return undefined;
+    const { label, line } = match;
     return {
         x: (line.x1 + line.x2) / 2,
         y: line.y,
         fieldWidth: line.x2 - line.x1,
-        label: label.str.trim().replace(/:$/, ''),
+        label: 'Signature',
     };
 };
 export const validateSignerName = (value) => {
@@ -147,22 +159,6 @@ export const parseSignatureInstructions = (text) => {
     const pageNumber = Number(pageMatch[1]);
     if (!Number.isSafeInteger(pageNumber) || pageNumber < 1)
         return undefined;
-    const coordinateMatch = text.match(/\bx\s*=\s*(\d{1,3}(?:\.\d+)?)\s*%\s*[,;]\s*y\s*=\s*(\d{1,3}(?:\.\d+)?)\s*%/i);
-    if (coordinateMatch) {
-        const percentX = Number(coordinateMatch[1]);
-        const percentY = Number(coordinateMatch[2]);
-        if (percentX < 15 ||
-            percentX > 85 ||
-            percentY < 15 ||
-            percentY > 85) {
-            return undefined;
-        }
-        return {
-            pageNumber,
-            placement: 'point',
-            coordinates: { x: percentX, y: percentY },
-        };
-    }
     const positionMatch = text.match(/\b(top|bottom)[\s-]*(left|center|right)\b|\b(left|center|right)[\s-]*(top|bottom)\b/i);
     let position;
     if (positionMatch) {
@@ -193,7 +189,7 @@ export const getPdfPageCount = async (pdfBytes) => {
         throw new InvalidSignaturePdfError('The uploaded file is not a readable PDF');
     }
 };
-export const resolveSignatureTarget = async (pdfBytes, pageNumber, coordinates) => {
+export const resolveSignatureTarget = async (pdfBytes, pageNumber) => {
     const loadingTask = getDocument({
         data: new Uint8Array(pdfBytes),
         useSystemFonts: true,
@@ -207,17 +203,6 @@ export const resolveSignatureTarget = async (pdfBytes, pageNumber, coordinates) 
             throw new Error('The requested PDF page does not exist');
         }
         const page = await document.getPage(pageNumber);
-        const viewport = page.getViewport({ scale: 1 });
-        if (coordinates) {
-            const [x, y] = viewport.convertToPdfPoint((coordinates.x / 100) * viewport.width, (coordinates.y / 100) * viewport.height);
-            return {
-                kind: 'point',
-                x,
-                y,
-                percentX: coordinates.x,
-                percentY: coordinates.y,
-            };
-        }
         const [textContent, operatorList] = await Promise.all([
             page.getTextContent(),
             page.getOperatorList(),
@@ -230,14 +215,7 @@ export const resolveSignatureTarget = async (pdfBytes, pageNumber, coordinates) 
         const field = findSignatureField(textItems, extractHorizontalLines(operatorList.fnArray, operatorList.argsArray));
         if (!field)
             return undefined;
-        const [viewportX, viewportY] = viewport.convertToViewportPoint(field.x, field.y + 20);
-        return {
-            kind: 'field',
-            ...field,
-            y: field.y,
-            percentX: (viewportX / viewport.width) * 100,
-            percentY: (viewportY / viewport.height) * 100,
-        };
+        return field;
     }
     finally {
         await loadingTask.destroy();
@@ -262,9 +240,7 @@ export const stampPdfWithSignature = async (pdfBytes, signaturePng, options) => 
     }
     const signature = await document.embedPng(signaturePng);
     const signatureWidthLimit = options.target
-        ? options.target.kind === 'field'
-            ? Math.min(150, options.target.fieldWidth * 0.9)
-            : 110
+        ? Math.min(150, options.target.fieldWidth * 0.9)
         : Math.min(blockWidth * 0.48, 150);
     const imageScale = Math.min(signatureWidthLimit / signature.width, 40 / signature.height);
     const imageWidth = signature.width * imageScale;
@@ -285,10 +261,7 @@ export const stampPdfWithSignature = async (pdfBytes, signaturePng, options) => 
     let imageY = y + (blockHeight - imageHeight) / 2;
     if (options.target) {
         imageX = options.target.x - imageWidth / 2;
-        imageY =
-            options.target.kind === 'field'
-                ? options.target.y
-                : options.target.y - imageHeight / 2;
+        imageY = options.target.y;
         if (imageX < 0 ||
             imageY < 0 ||
             imageX + imageWidth > pageWidth ||
