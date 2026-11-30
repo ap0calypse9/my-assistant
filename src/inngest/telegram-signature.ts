@@ -15,8 +15,10 @@ import {
   InvalidSignaturePdfError,
   InvalidSignerNameError,
   parseSignatureInstructions,
+  resolveSignatureTarget,
   stampPdfWithSignature,
   validateSignerName,
+  type SignatureTarget,
 } from '../pdf-signature.js'
 import {
   signatureStorage,
@@ -73,6 +75,29 @@ type SignatureStore = typeof signatureStorage
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isSignatureTarget = (value: unknown): value is SignatureTarget => {
+  if (!isRecord(value)) return false
+  if (
+    typeof value.x !== 'number' ||
+    !Number.isFinite(value.x) ||
+    typeof value.y !== 'number' ||
+    !Number.isFinite(value.y) ||
+    typeof value.percentX !== 'number' ||
+    !Number.isFinite(value.percentX) ||
+    typeof value.percentY !== 'number' ||
+    !Number.isFinite(value.percentY)
+  ) {
+    return false
+  }
+  if (value.kind === 'point') return true
+  return (
+    value.kind === 'field' &&
+    typeof value.fieldWidth === 'number' &&
+    Number.isFinite(value.fieldWidth) &&
+    typeof value.label === 'string'
+  )
+}
 
 const isSignatureRequest = (value: unknown): value is SignatureRequestData =>
   isRecord(value) &&
@@ -148,7 +173,7 @@ const isSignatureLogEntry = (value: unknown): value is TelegramSignatureLogEntry
 const replyWithSignatureInstructions = (chatId: number | string) =>
   sendTelegramMessage(
     chatId,
-    'Please resend the PDF with a caption like “Sign page 2 at bottom-right”. Supported positions are top-left, top-center, top-right, bottom-left, bottom-center, and bottom-right.',
+    'Please resend the PDF with a caption like “Sign page 2” to detect a labeled signature line. If no single line can be detected, use “Sign page 2 at x=50%, y=25%” (percentages from the page’s top-left; the point is the image center, from 15% to 85%). To place the image at a page corner instead, say “Sign page 2 at bottom-right corner”.',
   )
 
 const replyWithSignatureUsage = (chatId: number | string) =>
@@ -377,15 +402,35 @@ export const runTelegramSignatureRequest = async (
   }
 
   let pageCount: number
+  let target: SignatureTarget | undefined
   try {
     const result = await step.run('inspect-signature-pdf', async () => {
       const pdfBytes = await downloadTelegramFile(data.attachment)
-      return getPdfPageCount(pdfBytes)
+      const pageCount = await getPdfPageCount(pdfBytes)
+      const target =
+        instructions.placement === 'corner' ||
+        instructions.pageNumber > pageCount
+          ? undefined
+          : await resolveSignatureTarget(
+              pdfBytes,
+              instructions.pageNumber,
+              instructions.placement === 'point'
+                ? instructions.coordinates
+                : undefined,
+            )
+      return { pageCount, target: target ?? null }
     })
-    if (typeof result !== 'number' || !Number.isSafeInteger(result)) {
+    if (
+      !isRecord(result) ||
+      typeof result.pageCount !== 'number' ||
+      !Number.isSafeInteger(result.pageCount) ||
+      result.pageCount < 1 ||
+      (result.target !== null && !isSignatureTarget(result.target))
+    ) {
       throw new Error('Signature PDF inspection returned an invalid page count')
     }
-    pageCount = result
+    pageCount = result.pageCount
+    target = result.target === null ? undefined : result.target
   } catch (error) {
     if (!(error instanceof InvalidSignaturePdfError)) throw error
     await step.run('reject-invalid-signature-pdf', () =>
@@ -404,10 +449,32 @@ export const runTelegramSignatureRequest = async (
     return
   }
 
+  if (instructions.placement === 'auto' && !target) {
+    await step.run('request-manual-signature-point', () =>
+      sendTelegramMessage(
+        data.chatId,
+        `I could not identify one clear labeled signature line on page ${instructions.pageNumber}. Please resend the PDF with a caption like “Sign page ${instructions.pageNumber} at x=50%, y=25%”. The coordinates are percentages from the page’s top-left and mark the center of the signature image (15% to 85%).`,
+      ),
+    )
+    return
+  }
+
+  if (instructions.placement === 'point' && target?.kind !== 'point') {
+    throw new Error('The requested signature point could not be resolved')
+  }
+
+  const metadataPosition = instructions.position ?? 'bottom-right'
+  const placementDescription =
+    target?.kind === 'field'
+      ? `the detected “${target.label}” signature line (approximately x=${Math.round(target.percentX)}%, y=${Math.round(target.percentY)}% from the page’s top-left)`
+      : target?.kind === 'point'
+        ? `the requested point (x=${target.percentX}%, y=${target.percentY}% from the page’s top-left; image center)`
+        : `${metadataPosition} corner`
+
   await step.run('send-signature-confirmation-request', () =>
     sendTelegramMessage(
       data.chatId,
-      `Ready to apply your saved signature for ${signerName} to ${fileName}, page ${instructions.pageNumber}, ${instructions.position}. This is a visible image stamp, not a cryptographic signature. Reply /confirm ${data.requestId} to proceed or /cancel ${data.requestId} to cancel. The request expires in 10 minutes.`,
+      `Ready to apply your saved signature for ${signerName} to ${fileName}, page ${instructions.pageNumber}, at ${placementDescription}. The signer/date stamp will remain at the ${metadataPosition} corner. This is a visible image stamp, not a cryptographic signature. Reply /confirm ${data.requestId} to proceed or /cancel ${data.requestId} to cancel. The request expires in 10 minutes.`,
     ),
   )
 
@@ -464,9 +531,10 @@ export const runTelegramSignatureRequest = async (
       signature.image,
       {
         pageNumber: instructions.pageNumber,
-        position: instructions.position,
+        position: metadataPosition,
         signerName: signature.signerName,
         timestamp,
+        ...(target ? { target } : {}),
       },
     )
     const outputFileName = `stamped-${fileName}`

@@ -13,6 +13,7 @@ import { PDFDocument } from 'pdf-lib'
 import { Jimp, JimpMime } from 'jimp'
 import {
   parseSignatureInstructions,
+  resolveSignatureTarget,
   stampPdfWithSignature,
 } from '../src/pdf-signature.ts'
 import { createDaytonaComputerTools } from '../src/daytona-computer-tools.ts'
@@ -508,12 +509,123 @@ test('routes signature management commands with update_id deduplication', async 
   assert.equal(events[2].data.command, 'deletesignature')
 })
 
-test('parses signature placement only when page and position are explicit', () => {
+test('parses automatic, explicit corner, and coordinate signature placement', () => {
   assert.deepEqual(
     parseSignatureInstructions('Sign page 2 at bottom-right'),
-    { pageNumber: 2, position: 'bottom-right' },
+    { pageNumber: 2, placement: 'auto', position: 'bottom-right' },
+  )
+  assert.deepEqual(
+    parseSignatureInstructions('Sign page 2 at bottom-right corner'),
+    { pageNumber: 2, placement: 'corner', position: 'bottom-right' },
+  )
+  assert.deepEqual(
+    parseSignatureInstructions('Sign page 2 at x=52%, y=25%'),
+    {
+      pageNumber: 2,
+      placement: 'point',
+      coordinates: { x: 52, y: 25 },
+    },
   )
   assert.equal(parseSignatureInstructions('Please sign this'), undefined)
+  assert.equal(
+    parseSignatureInstructions('Sign page 2 at x=99%, y=25%'),
+    undefined,
+  )
+})
+
+test('detects a unique labeled signature line and declines ambiguous PDFs', async () => {
+  const document = await PDFDocument.create()
+  const page = document.addPage([612, 792])
+  page.drawText('Signature', { x: 72, y: 560, size: 10 })
+  page.drawLine({
+    start: { x: 72, y: 580 },
+    end: { x: 230, y: 580 },
+    thickness: 1,
+  })
+
+  const target = await resolveSignatureTarget(
+    await document.save(),
+    1,
+  )
+  assert.equal(target?.kind, 'field')
+  assert.equal(target?.x, 151)
+  assert.equal(target?.y, 580)
+  assert.equal(target?.label, 'Signature')
+  const point = await resolveSignatureTarget(
+    await document.save(),
+    1,
+    { x: 52, y: 25 },
+  )
+  assert.equal(point?.kind, 'point')
+  assert.equal(point?.percentX, 52)
+  assert.equal(point?.percentY, 25)
+
+  const ambiguous = await PDFDocument.create()
+  ambiguous.addPage([612, 792])
+  assert.equal(
+    await resolveSignatureTarget(await ambiguous.save(), 1),
+    undefined,
+  )
+})
+
+test('asks for a page-relative point instead of guessing when no field is found', async (t) => {
+  configureEnv(t)
+  const document = await PDFDocument.create()
+  document.addPage([612, 792])
+  const pdfBytes = Buffer.from(await document.save())
+  const sentMessages = []
+  let waitedForConfirmation = false
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = new URL(String(input))
+    if (url.pathname.endsWith('/getFile')) {
+      return Response.json({
+        ok: true,
+        result: { file_path: 'documents/contract.pdf', file_size: pdfBytes.length },
+      })
+    }
+    if (url.pathname.includes('/file/bot')) return new Response(pdfBytes)
+    assert.ok(url.pathname.endsWith('/sendMessage'))
+    sentMessages.push(JSON.parse(String(init.body)))
+    return Response.json({ ok: true })
+  })
+
+  await runTelegramSignatureRequest(
+    {
+      updateId: 790,
+      chatId: 123,
+      userId: 456,
+      chatType: 'private',
+      text: 'Sign page 1 at bottom-right',
+      requestId: '123e4567-e89b-42d3-a456-426614174000',
+      attachment: {
+        fileId: 'private-contract',
+        fileName: 'contract.pdf',
+        mimeType: 'application/pdf',
+        fileSize: pdfBytes.length,
+      },
+    },
+    {
+      run: async (_id, handler) => handler(),
+      waitForEvent: async () => {
+        waitedForConfirmation = true
+        return undefined
+      },
+    },
+    {
+      getSignerName: async () => 'Jane Doe',
+      getSignature: async () => undefined,
+      setSignature: async () => {},
+      deleteSignature: async () => false,
+      appendSigningLog: async () => {},
+    },
+  )
+
+  assert.equal(waitedForConfirmation, false)
+  assert.match(
+    sentMessages[0].text,
+    /could not identify one clear labeled signature line/,
+  )
+  assert.match(sentMessages[0].text, /x=50%, y=25%/)
 })
 
 test("stamps a PDF in memory with the user's image and visible metadata", async () => {
@@ -1023,7 +1135,13 @@ test('signature confirmation stays allowlisted without a Neon pending-request ta
 test('signing uses only the requester signature and keeps /confirm user-bound', async (t) => {
   configureEnv(t)
   const document = await PDFDocument.create()
-  document.addPage([612, 792])
+  const page = document.addPage([612, 792])
+  page.drawText('Signature', { x: 72, y: 560, size: 10 })
+  page.drawLine({
+    start: { x: 72, y: 580 },
+    end: { x: 230, y: 580 },
+    thickness: 1,
+  })
   const pdfBytes = Buffer.from(await document.save())
   const signaturePng = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
@@ -1109,7 +1227,11 @@ test('signing uses only the requester signature and keeps /confirm user-bound', 
   assert.deepEqual(fetchedFiles, ['private-contract', 'private-contract'])
   assert.match(waitOptions.if, /async\.data\.userId == event\.data\.userId/)
   assert.match(waitOptions.if, /async\.data\.chatId == event\.data\.chatId/)
-  assert.match(sentMessages[0].text, /contract\.pdf, page 1, bottom-right/)
+  assert.match(sentMessages[0].text, /contract\.pdf, page 1, at the detected/)
+  assert.match(
+    sentMessages[0].text,
+    /signer\/date stamp will remain at the bottom-right corner/,
+  )
   assert.match(sentMessages[0].text, /Jane Doe/)
   assert.equal(uploadedPdf.get('document').name, 'stamped-contract.pdf')
   assert.equal(
