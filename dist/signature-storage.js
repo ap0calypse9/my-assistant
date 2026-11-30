@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Daytona } from '@daytona/sdk';
+import { DAYTONA_US_REGION } from './daytona-config.js';
 import { validateSignerName } from './pdf-signature.js';
 import { MAX_TELEGRAM_FILE_BYTES } from './telegram-api.js';
 export const BOT_FILES_VOLUME_NAME = 'telegram-bot-files';
@@ -45,9 +46,11 @@ const createDaytonaSignatureSandbox = async () => {
         });
         const image = await daytona.v2.images.pull('node:22-bookworm-slim', {
             name: 'telegram-bot-node-22',
+            region: DAYTONA_US_REGION,
             timeoutSeconds: 300,
         });
         const sandbox = await daytona.v2.create(image.id, {
+            region: DAYTONA_US_REGION,
             persistent: false,
             autoDelete: true,
             lifecyclePolicy: { timeoutSeconds: 900, onTimeout: 'delete' },

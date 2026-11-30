@@ -1,4 +1,5 @@
 import { Daytona } from '@daytona/sdk'
+import { DAYTONA_US_REGION } from './daytona-config.js'
 
 const main = async () => {
   const apiKey = process.env.DAYTONA_API_KEY?.trim()
@@ -12,7 +13,10 @@ const main = async () => {
   let sandbox: Awaited<ReturnType<typeof daytona.v0.create>> | undefined
 
   try {
-    sandbox = await daytona.v0.create({ language: 'typescript' })
+    sandbox = await daytona.v0.create({
+      language: 'typescript',
+      target: DAYTONA_US_REGION,
+    })
     const response = await sandbox.process.codeRun(
       'console.log("Hello World")',
       undefined,

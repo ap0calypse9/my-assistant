@@ -23,7 +23,7 @@ The Telegram assistant can search for current information and read public pages 
 
 ## Daytona sandbox smoke test
 
-Create a Daytona API key at [the Daytona dashboard](https://app.daytona.com/dashboard/keys), then set `DAYTONA_API_KEY` in your shell or local, git-ignored `.env` file. The smoke test uses the Daytona v0 API to create a TypeScript sandbox, run `Hello World`, print the captured output, and delete the sandbox. It requires Node.js 22.15 or newer.
+Create a Daytona API key at [the Daytona dashboard](https://app.daytona.com/dashboard/keys), then set `DAYTONA_API_KEY` in your shell or local, git-ignored `.env` file. Daytona sandbox creation is pinned to the US region (`us`). The smoke test uses the Daytona v0 API to create a TypeScript sandbox, run `Hello World`, print the captured output, and delete the sandbox. It requires Node.js 22.15 or newer.
 
 ```sh
 npm run daytona:hello-world

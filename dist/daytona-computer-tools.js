@@ -1,5 +1,6 @@
 import { Daytona } from '@daytona/sdk';
 import { jsonSchema, tool } from 'ai';
+import { DAYTONA_US_REGION } from './daytona-config.js';
 import { MAX_TELEGRAM_FILE_BYTES, sanitizeTelegramFileName } from './telegram-api.js';
 export const MAX_DAYTONA_COMPUTER_CALLS = 5;
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -103,6 +104,7 @@ export const createDaytonaSandboxForFile = async (file) => {
     try {
         sandbox = await daytona.v0.create({
             language: 'typescript',
+            target: DAYTONA_US_REGION,
             ephemeral: true,
             networkBlockAll: true,
         });

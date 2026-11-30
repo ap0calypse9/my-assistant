@@ -1,6 +1,7 @@
 import { Daytona } from '@daytona/sdk'
 import { jsonSchema, tool } from 'ai'
 import type { Sandbox } from '@daytona/sdk/v0'
+import { DAYTONA_US_REGION } from './daytona-config.js'
 import { MAX_TELEGRAM_FILE_BYTES, sanitizeTelegramFileName } from './telegram-api.js'
 
 export const MAX_DAYTONA_COMPUTER_CALLS = 5
@@ -153,6 +154,7 @@ export const createDaytonaSandboxForFile = async (
   try {
     sandbox = await daytona.v0.create({
       language: 'typescript',
+      target: DAYTONA_US_REGION,
       ephemeral: true,
       networkBlockAll: true,
     })
