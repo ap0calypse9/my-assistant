@@ -16,6 +16,7 @@ import {
   resolveSignatureTarget,
   stampPdfWithSignature,
 } from '../src/pdf-signature.ts'
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { createDaytonaComputerTools } from '../src/daytona-computer-tools.ts'
 import {
   runTelegramSignatureCommand,
@@ -521,7 +522,7 @@ test('parses automatic placement and an explicit corner override', () => {
   assert.equal(parseSignatureInstructions('Please sign this'), undefined)
 })
 
-test('detects a unique labeled signature line and declines ambiguous PDFs', async () => {
+test('detects labeled signature and date lines and declines unlabelled PDFs', async () => {
   const document = await PDFDocument.create()
   const page = document.addPage([612, 792])
   page.drawText('PARTY A - AUTHORIZED SIGNATURE', {
@@ -534,21 +535,76 @@ test('detects a unique labeled signature line and declines ambiguous PDFs', asyn
     end: { x: 230, y: 580 },
     thickness: 1,
   })
+  page.drawText('Date:', { x: 280, y: 560, size: 10 })
+  page.drawLine({
+    start: { x: 315, y: 580 },
+    end: { x: 420, y: 580 },
+    thickness: 1,
+  })
 
   const target = await resolveSignatureTarget(
     await document.save(),
     1,
   )
   assert.ok(target)
-  assert.equal(target?.x, 151)
-  assert.equal(target?.y, 580)
-  assert.equal(target?.label, 'Signature')
+  assert.equal(target.signature.label, 'SIGNATURE')
+  assert.equal(target.signature.fieldWidth, 158)
+  assert.equal(target.date?.label, 'Date')
+  assert.equal(target.date?.fieldWidth, 105)
 
   const ambiguous = await PDFDocument.create()
   ambiguous.addPage([612, 792])
   assert.equal(
     await resolveSignatureTarget(await ambiguous.save(), 1),
     undefined,
+  )
+})
+
+test('detects AcroForm signature and date widgets and fills the date field', async () => {
+  const document = await PDFDocument.create()
+  const page = document.addPage([612, 792])
+  const form = document.getForm()
+  const signatureField = form.createTextField('party_a_signature')
+  signatureField.addToPage(page, {
+    x: 72,
+    y: 560,
+    width: 180,
+    height: 36,
+  })
+  const dateField = form.createTextField('party_a_date')
+  dateField.setMaxLength(8)
+  dateField.addToPage(page, {
+    x: 280,
+    y: 560,
+    width: 100,
+    height: 20,
+  })
+
+  const pdfBytes = await document.save()
+  const target = await resolveSignatureTarget(pdfBytes, 1)
+  assert.ok(target)
+  assert.equal(target.signature.fieldName, 'party_a_signature')
+  assert.equal(target.date?.fieldName, 'party_a_date')
+
+  const signaturePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
+    'base64',
+  )
+  const stampedPdf = await stampPdfWithSignature(pdfBytes, signaturePng, {
+    pageNumber: 1,
+    position: 'bottom-right',
+    signerName: 'Test Signer',
+    timestamp: '2026-01-02T03:04:05.000Z',
+    target,
+  })
+  const stampedDocument = await PDFDocument.load(stampedPdf)
+  assert.equal(
+    stampedDocument.getForm().getTextField('party_a_date').getText(),
+    '01/02/26',
+  )
+  assert.deepEqual(
+    stampedDocument.getForm().getFields().map((field) => field.getName()),
+    ['party_a_date'],
   )
 })
 
@@ -1126,6 +1182,12 @@ test('signing uses only the requester signature and keeps /confirm user-bound', 
     end: { x: 230, y: 580 },
     thickness: 1,
   })
+  page.drawText('Date:', { x: 280, y: 560, size: 10 })
+  page.drawLine({
+    start: { x: 315, y: 580 },
+    end: { x: 420, y: 580 },
+    thickness: 1,
+  })
   const pdfBytes = Buffer.from(await document.save())
   const signaturePng = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
@@ -1212,18 +1274,35 @@ test('signing uses only the requester signature and keeps /confirm user-bound', 
   assert.match(waitOptions.if, /async\.data\.userId == event\.data\.userId/)
   assert.match(waitOptions.if, /async\.data\.chatId == event\.data\.chatId/)
   assert.match(sentMessages[0].text, /contract\.pdf, page 1, at the detected/)
+  assert.match(sentMessages[0].text, /fill its related date field/)
   assert.match(
     sentMessages[0].text,
-    /signer\/date stamp will remain at the bottom-right corner/,
+    /signer\/time note will be kept clear of the detected fields/,
   )
   assert.match(sentMessages[0].text, /Jane Doe/)
   assert.equal(uploadedPdf.get('document').name, 'stamped-contract.pdf')
+  const signedBytes = new Uint8Array(
+    await uploadedPdf.get('document').arrayBuffer(),
+  )
   assert.equal(
-    (await PDFDocument.load(
-      Buffer.from(await uploadedPdf.get('document').arrayBuffer()),
-    )).getPageCount(),
+    (await PDFDocument.load(signedBytes)).getPageCount(),
     1,
   )
+  const signedTask = getDocument({
+    data: signedBytes,
+    useSystemFonts: true,
+    useWorkerFetch: false,
+  })
+  const signedDocument = await signedTask.promise
+  const signedText = await (await signedDocument.getPage(1)).getTextContent()
+  assert.ok(
+    signedText.items.some(
+      (item) =>
+        'str' in item &&
+        item.str.includes(events[0].data.timestamp.slice(0, 10)),
+    ),
+  )
+  await signedTask.destroy()
   assert.equal(events.length, 1)
   assert.equal(events[0].name, 'telegram/signature.logged')
   assert.deepEqual(events[0].data, {

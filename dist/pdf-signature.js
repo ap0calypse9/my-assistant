@@ -63,6 +63,15 @@ const isPdfTextItem = (value) => {
         typeof value.height === 'number' &&
         Number.isFinite(value.height));
 };
+const isPdfWidgetAnnotation = (value) => {
+    if (!isRecord(value))
+        return false;
+    return (value.annotationType === 20 &&
+        typeof value.fieldName === 'string' &&
+        typeof value.fieldType === 'string' &&
+        isFiniteNumberArray(value.rect) &&
+        value.rect.length === 4);
+};
 const extractHorizontalLines = (operations, argumentsList) => {
     const lines = [];
     for (let index = 0; index < operations.length; index += 1) {
@@ -99,49 +108,110 @@ const extractHorizontalLines = (operations, argumentsList) => {
     }
     return lines;
 };
-const findSignatureField = (textItems, lines) => {
-    const labels = textItems.filter((item) => /\bsignature\b/i.test(item.str.trim()));
+const findLabeledFields = (textItems, lines, pattern) => {
+    const labels = [];
+    for (const item of textItems) {
+        const match = item.str.match(pattern);
+        if (match)
+            labels.push({ item, label: match[0].trim().replace(/:$/, '') });
+    }
     const matches = [];
     for (const label of labels) {
-        const labelX = label.transform[4];
-        const labelY = label.transform[5];
+        const labelX = label.item.transform[4];
+        const labelY = label.item.transform[5];
         if (labelX === undefined || labelY === undefined)
             continue;
-        const labelRight = labelX + label.width;
+        const labelRight = labelX + label.item.width;
         const nearbyLines = lines
             .filter((line) => {
             const distance = Math.abs(line.y - labelY);
-            const overlapsLabel = line.x1 <= labelRight + 20 && line.x2 >= labelX - 20;
-            return distance <= 80 && overlapsLabel && line.x2 - line.x1 >= 50;
+            const horizontalGap = Math.max(0, line.x1 - labelRight, labelX - line.x2);
+            return (distance >= 2 &&
+                distance <= Math.max(80, label.item.height * 5) &&
+                horizontalGap <= 45 &&
+                line.x2 - line.x1 >= 35);
         })
-            .sort((left, right) => Math.abs(left.y - labelY) - Math.abs(right.y - labelY));
-        const line = nearbyLines[0];
-        if (!line)
+            .map((line) => ({
+            line,
+            score: Math.abs(line.y - labelY) +
+                Math.max(0, line.x1 - labelRight, labelX - line.x2) * 2,
+        }))
+            .sort((left, right) => left.score - right.score);
+        const nearest = nearbyLines[0];
+        if (!nearest)
             continue;
         const nextLine = nearbyLines[1];
         if (nextLine &&
-            Math.abs(Math.abs(nextLine.y - labelY) - Math.abs(line.y - labelY)) < 2) {
+            Math.abs(nextLine.score - nearest.score) < 3) {
             continue;
         }
-        matches.push({ label, line });
+        matches.push({ label, line: nearest.line, score: nearest.score });
     }
-    const uniqueMatches = matches.filter((match, index) => !matches
-        .slice(0, index)
-        .some((other) => Math.abs(other.line.y - match.line.y) <= 1 &&
-        Math.abs(other.line.x1 - match.line.x1) <= 1 &&
-        Math.abs(other.line.x2 - match.line.x2) <= 1));
-    if (uniqueMatches.length !== 1)
-        return undefined;
-    const match = uniqueMatches[0];
-    if (!match)
-        return undefined;
-    const { label, line } = match;
+    const uniqueMatches = matches.filter((match, index) => matches.slice(0, index).every((other) => Math.abs(other.line.y - match.line.y) > 1 ||
+        Math.abs(other.line.x1 - match.line.x1) > 1 ||
+        Math.abs(other.line.x2 - match.line.x2) > 1));
+    return uniqueMatches.map(({ label, line }) => {
+        const labelX = label.item.transform[4] ?? line.x1;
+        const labelRight = labelX + label.item.width;
+        const x = line.x1 >= labelRight - 4 ? line.x1 : labelX;
+        return {
+            x: line.x1,
+            y: line.y + 2,
+            fieldWidth: line.x2 - line.x1,
+            fieldHeight: 28,
+            label: label.label,
+        };
+    });
+};
+const makeWidgetTarget = (annotation, label) => {
+    const [x1, y1, x2, y2] = annotation.rect;
+    if (x1 === undefined ||
+        y1 === undefined ||
+        x2 === undefined ||
+        y2 === undefined) {
+        throw new Error('PDF form field has an invalid rectangle');
+    }
     return {
-        x: (line.x1 + line.x2) / 2,
-        y: line.y,
-        fieldWidth: line.x2 - line.x1,
-        label: 'Signature',
+        x: Math.min(x1, x2),
+        y: Math.min(y1, y2),
+        fieldWidth: Math.abs(x2 - x1),
+        fieldHeight: Math.abs(y2 - y1),
+        label,
+        fieldName: annotation.fieldName,
+        formFieldType: annotation.fieldType,
     };
+};
+const normalizedFieldName = (value) => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const signatureWidget = (annotation) => annotation.fieldType === 'Sig' ||
+    /\b(signature|sign here|signatory|signed by)\b/i.test(normalizedFieldName(`${annotation.fieldName} ${annotation.alternativeText ?? ''}`));
+const dateWidget = (annotation) => /\b(date|dated|signed date|date signed)\b/i.test(normalizedFieldName(`${annotation.fieldName} ${annotation.alternativeText ?? ''}`));
+const chooseRelatedDateField = (signature, dateFields) => {
+    if (dateFields.length === 0)
+        return undefined;
+    if (dateFields.length === 1)
+        return dateFields[0];
+    if (signature.fieldName) {
+        const signaturePrefix = normalizedFieldName(signature.fieldName)
+            .replace(/\b(signature|sign here|signatory|signed by)\b/g, '')
+            .trim();
+        const matching = dateFields.filter((field) => {
+            if (!field.fieldName)
+                return false;
+            const dateName = normalizedFieldName(field.fieldName)
+                .replace(/\b(date|dated|signed)\b/g, '')
+                .trim();
+            return signaturePrefix && dateName.startsWith(signaturePrefix);
+        });
+        if (matching.length === 1)
+            return matching[0];
+    }
+    return dateFields
+        .map((field) => ({
+        field,
+        distance: Math.abs(field.x - signature.x) +
+            Math.abs(field.y - signature.y) * 2,
+    }))
+        .sort((left, right) => left.distance - right.distance)[0]?.field;
 };
 export const validateSignerName = (value) => {
     const signerName = value.trim();
@@ -203,7 +273,8 @@ export const resolveSignatureTarget = async (pdfBytes, pageNumber) => {
             throw new Error('The requested PDF page does not exist');
         }
         const page = await document.getPage(pageNumber);
-        const [textContent, operatorList] = await Promise.all([
+        const [annotations, textContent, operatorList] = await Promise.all([
+            page.getAnnotations({ intent: 'display' }),
             page.getTextContent(),
             page.getOperatorList(),
         ]);
@@ -212,10 +283,26 @@ export const resolveSignatureTarget = async (pdfBytes, pageNumber) => {
             if (isPdfTextItem(item))
                 textItems.push(item);
         }
-        const field = findSignatureField(textItems, extractHorizontalLines(operatorList.fnArray, operatorList.argsArray));
-        if (!field)
+        const lines = extractHorizontalLines(operatorList.fnArray, operatorList.argsArray);
+        const widgets = annotations.filter(isPdfWidgetAnnotation);
+        const signatureAnnotation = widgets.find(signatureWidget);
+        const dateAnnotations = widgets
+            .filter(dateWidget)
+            .filter((annotation) => annotation !== signatureAnnotation);
+        const signatureField = signatureAnnotation !== undefined
+            ? makeWidgetTarget(signatureAnnotation, 'Signature form field')
+            : findLabeledFields(textItems, lines, /\b(signature|sign here|signatory|signed by)\b/i)[0];
+        if (!signatureField)
             return undefined;
-        return field;
+        const dateFields = [
+            ...dateAnnotations.map((annotation) => makeWidgetTarget(annotation, 'Date form field')),
+            ...findLabeledFields(textItems, lines, /\bdate\b/i),
+        ];
+        const relatedDateField = chooseRelatedDateField(signatureField, dateFields);
+        return {
+            signature: signatureField,
+            ...(relatedDateField ? { date: relatedDateField } : {}),
+        };
     }
     finally {
         await loadingTask.destroy();
@@ -239,35 +326,121 @@ export const stampPdfWithSignature = async (pdfBytes, signaturePng, options) => 
         throw new Error('The selected PDF page is too small for the signature stamp');
     }
     const signature = await document.embedPng(signaturePng);
-    const signatureWidthLimit = options.target
-        ? Math.min(150, options.target.fieldWidth * 0.9)
+    const signatureTarget = options.target?.signature;
+    const signatureWidthLimit = signatureTarget
+        ? Math.min(150, Math.max(1, signatureTarget.fieldWidth - 8))
         : Math.min(blockWidth * 0.48, 150);
-    const imageScale = Math.min(signatureWidthLimit / signature.width, 40 / signature.height);
+    const signatureHeightLimit = signatureTarget
+        ? Math.min(40, Math.max(1, signatureTarget.fieldHeight > 28
+            ? signatureTarget.fieldHeight - 4
+            : 24))
+        : 40;
+    const imageScale = Math.min(signatureWidthLimit / signature.width, signatureHeightLimit / signature.height);
     const imageWidth = signature.width * imageScale;
     const imageHeight = signature.height * imageScale;
     const metadataX = Math.min(signatureWidthLimit, blockWidth * 0.48) + 12;
     const metadataWidth = blockWidth - metadataX;
     const horizontal = options.position.split('-')[1];
     const vertical = options.position.split('-')[0];
-    const x = horizontal === 'left'
-        ? 36
-        : horizontal === 'right'
-            ? pageWidth - blockWidth - 36
-            : (pageWidth - blockWidth) / 2;
-    const y = vertical === 'top' ? pageHeight - blockHeight - 36 : 36;
+    const requestedPosition = `${vertical}-${horizontal}`;
+    const positionOrder = [
+        requestedPosition,
+        'bottom-left',
+        'bottom-center',
+        'bottom-right',
+        'top-left',
+        'top-center',
+        'top-right',
+    ];
+    const uniquePositions = [...new Set(positionOrder)];
+    const getPosition = (position) => {
+        const [positionVertical, positionHorizontal] = position.split('-');
+        return {
+            x: positionHorizontal === 'left'
+                ? 36
+                : positionHorizontal === 'right'
+                    ? pageWidth - blockWidth - 36
+                    : (pageWidth - blockWidth) / 2,
+            y: positionVertical === 'top' ? pageHeight - blockHeight - 36 : 36,
+        };
+    };
+    const targets = options.target
+        ? [options.target.signature, options.target.date].filter((target) => target !== undefined)
+        : [];
+    const doesOverlap = (position) => {
+        const box = getPosition(position);
+        return targets.some((target) => box.x < target.x + target.fieldWidth &&
+            box.x + blockWidth > target.x &&
+            box.y < target.y + target.fieldHeight &&
+            box.y + blockHeight > target.y);
+    };
+    const selectedPosition = uniquePositions.find((position) => !doesOverlap(position)) ??
+        requestedPosition;
+    const { x, y } = getPosition(selectedPosition);
     const font = await document.embedFont(StandardFonts.Helvetica);
     const fontSize = 7;
     let imageX = x;
     let imageY = y + (blockHeight - imageHeight) / 2;
-    if (options.target) {
-        imageX = options.target.x - imageWidth / 2;
-        imageY = options.target.y;
+    if (signatureTarget) {
+        imageX = signatureTarget.x + (signatureTarget.fieldWidth - imageWidth) / 2;
+        imageY =
+            signatureTarget.y +
+                (signatureTarget.fieldHeight > 28
+                    ? (signatureTarget.fieldHeight - imageHeight) / 2
+                    : 0);
         if (imageX < 0 ||
             imageY < 0 ||
             imageX + imageWidth > pageWidth ||
             imageY + imageHeight > pageHeight) {
             throw new Error('The selected signature point is too close to the page edge');
         }
+    }
+    if (options.target?.date) {
+        const dateField = options.target.date;
+        const [year, month, day] = options.timestamp.slice(0, 10).split('-');
+        if (!year || !month || !day) {
+            throw new Error('The signing timestamp is not a valid date');
+        }
+        let dateValue = `${year}-${month}-${day}`;
+        if (dateField.fieldName && dateField.formFieldType === 'Tx') {
+            const form = document.getForm();
+            const textField = form.getTextField(dateField.fieldName);
+            const maxLength = textField.getMaxLength();
+            const boundedDateValue = maxLength === undefined || maxLength >= 10
+                ? `${year}-${month}-${day}`
+                : maxLength >= 8
+                    ? `${month}/${day}/${year.slice(-2)}`
+                    : maxLength >= 5
+                        ? `${month}/${year.slice(-2)}`
+                        : undefined;
+            if (!boundedDateValue) {
+                throw new Error('The detected date field is too short to fill');
+            }
+            dateValue = boundedDateValue;
+            textField.setText(dateValue);
+            form.updateFieldAppearances(font);
+        }
+        else {
+            const dateFontSize = Math.min(11, Math.max(6, dateField.fieldHeight * 0.6));
+            if (font.widthOfTextAtSize(dateValue, dateFontSize) > dateField.fieldWidth) {
+                throw new Error('The detected date field is too small to fill');
+            }
+            page.drawText(dateValue, {
+                x: dateField.x + 2,
+                y: dateField.y,
+                font,
+                size: dateFontSize,
+                color: rgb(0.1, 0.1, 0.1),
+            });
+        }
+    }
+    if (signatureTarget?.fieldName) {
+        const form = document.getForm();
+        const field = form
+            .getFields()
+            .find((candidate) => candidate.getName() === signatureTarget.fieldName);
+        if (field)
+            form.removeField(field);
     }
     page.drawImage(signature, {
         x: imageX,

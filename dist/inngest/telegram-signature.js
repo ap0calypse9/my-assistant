@@ -14,7 +14,7 @@ const SUPPORTED_SIGNATURE_MIME_TYPES = new Set([
     'image/tiff',
 ]);
 const isRecord = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isSignatureTarget = (value) => {
+const isPdfFieldTarget = (value) => {
     if (!isRecord(value))
         return false;
     if (typeof value.x !== 'number' ||
@@ -23,11 +23,16 @@ const isSignatureTarget = (value) => {
         !Number.isFinite(value.y) ||
         typeof value.fieldWidth !== 'number' ||
         !Number.isFinite(value.fieldWidth) ||
+        typeof value.fieldHeight !== 'number' ||
+        !Number.isFinite(value.fieldHeight) ||
         typeof value.label !== 'string') {
         return false;
     }
     return true;
 };
+const isSignatureTarget = (value) => isRecord(value) &&
+    isPdfFieldTarget(value.signature) &&
+    (value.date === undefined || isPdfFieldTarget(value.date));
 const isSignatureRequest = (value) => isRecord(value) &&
     typeof value.updateId === 'number' &&
     Number.isSafeInteger(value.updateId) &&
@@ -258,11 +263,14 @@ export const runTelegramSignatureRequest = async (data, step, storage = signatur
     }
     const metadataPosition = instructions.position ?? 'bottom-right';
     const placementDescription = target
-        ? `the detected “${target.label}” signature line`
+        ? `the detected ${target.signature.label}${target.date ? ' and fill its related date field' : ''}`
         : instructions.placement === 'corner'
             ? `${metadataPosition} corner`
             : `${metadataPosition} corner (no signature line detected; using the caption/default fallback)`;
-    await step.run('send-signature-confirmation-request', () => sendTelegramMessage(data.chatId, `Ready to apply your saved signature for ${signerName} to ${fileName}, page ${instructions.pageNumber}, at ${placementDescription}. The signer/date stamp will remain at the ${metadataPosition} corner. This is a visible image stamp, not a cryptographic signature. Reply /confirm ${data.requestId} to proceed or /cancel ${data.requestId} to cancel. The request expires in 10 minutes.`));
+    const metadataDescription = target
+        ? 'A visible signer/time note will be kept clear of the detected fields.'
+        : `The signer/date stamp will remain at the ${metadataPosition} corner.`;
+    await step.run('send-signature-confirmation-request', () => sendTelegramMessage(data.chatId, `Ready to apply your saved signature for ${signerName} to ${fileName}, page ${instructions.pageNumber}, at ${placementDescription}. ${metadataDescription} This is a visible image stamp, not a cryptographic signature. Reply /confirm ${data.requestId} to proceed or /cancel ${data.requestId} to cancel. The request expires in 10 minutes.`));
     const decision = await step.waitForEvent('wait-for-signature-decision', {
         event: 'telegram/signature.decision',
         if: 'async.data.requestId == event.data.requestId && async.data.userId == event.data.userId && async.data.chatId == event.data.chatId',

@@ -76,7 +76,7 @@ type SignatureStore = typeof signatureStorage
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-const isSignatureTarget = (value: unknown): value is SignatureTarget => {
+const isPdfFieldTarget = (value: unknown): boolean => {
   if (!isRecord(value)) return false
   if (
     typeof value.x !== 'number' ||
@@ -85,12 +85,19 @@ const isSignatureTarget = (value: unknown): value is SignatureTarget => {
     !Number.isFinite(value.y) ||
     typeof value.fieldWidth !== 'number' ||
     !Number.isFinite(value.fieldWidth) ||
+    typeof value.fieldHeight !== 'number' ||
+    !Number.isFinite(value.fieldHeight) ||
     typeof value.label !== 'string'
   ) {
     return false
   }
   return true
 }
+
+const isSignatureTarget = (value: unknown): value is SignatureTarget =>
+  isRecord(value) &&
+  isPdfFieldTarget(value.signature) &&
+  (value.date === undefined || isPdfFieldTarget(value.date))
 
 const isSignatureRequest = (value: unknown): value is SignatureRequestData =>
   isRecord(value) &&
@@ -439,15 +446,20 @@ export const runTelegramSignatureRequest = async (
   const metadataPosition = instructions.position ?? 'bottom-right'
   const placementDescription =
     target
-      ? `the detected “${target.label}” signature line`
+      ? `the detected ${target.signature.label}${
+          target.date ? ' and fill its related date field' : ''
+        }`
       : instructions.placement === 'corner'
         ? `${metadataPosition} corner`
         : `${metadataPosition} corner (no signature line detected; using the caption/default fallback)`
+  const metadataDescription = target
+    ? 'A visible signer/time note will be kept clear of the detected fields.'
+    : `The signer/date stamp will remain at the ${metadataPosition} corner.`
 
   await step.run('send-signature-confirmation-request', () =>
     sendTelegramMessage(
       data.chatId,
-      `Ready to apply your saved signature for ${signerName} to ${fileName}, page ${instructions.pageNumber}, at ${placementDescription}. The signer/date stamp will remain at the ${metadataPosition} corner. This is a visible image stamp, not a cryptographic signature. Reply /confirm ${data.requestId} to proceed or /cancel ${data.requestId} to cancel. The request expires in 10 minutes.`,
+      `Ready to apply your saved signature for ${signerName} to ${fileName}, page ${instructions.pageNumber}, at ${placementDescription}. ${metadataDescription} This is a visible image stamp, not a cryptographic signature. Reply /confirm ${data.requestId} to proceed or /cancel ${data.requestId} to cancel. The request expires in 10 minutes.`,
     ),
   )
 
