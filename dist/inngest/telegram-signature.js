@@ -32,6 +32,7 @@ const isPdfFieldTarget = (value) => {
 };
 const isSignatureTarget = (value) => isRecord(value) &&
     isPdfFieldTarget(value.signature) &&
+    (value.name === undefined || isPdfFieldTarget(value.name)) &&
     (value.date === undefined || isPdfFieldTarget(value.date));
 const isSignatureRequest = (value) => isRecord(value) &&
     typeof value.updateId === 'number' &&
@@ -263,7 +264,7 @@ export const runTelegramSignatureRequest = async (data, step, storage = signatur
     }
     const metadataPosition = instructions.position ?? 'bottom-right';
     const placementDescription = target
-        ? `the detected ${target.signature.label}${target.date ? ' and fill its related date field' : ''}`
+        ? `the detected ${target.signature.label}${target.name ? ', fill its related name field' : ''}${target.date ? ' and fill its related date field' : ''}`
         : instructions.placement === 'corner'
             ? `${metadataPosition} corner`
             : `${metadataPosition} corner (no signature line detected; using the caption/default fallback)`;

@@ -97,6 +97,7 @@ const isPdfFieldTarget = (value: unknown): boolean => {
 const isSignatureTarget = (value: unknown): value is SignatureTarget =>
   isRecord(value) &&
   isPdfFieldTarget(value.signature) &&
+  (value.name === undefined || isPdfFieldTarget(value.name)) &&
   (value.date === undefined || isPdfFieldTarget(value.date))
 
 const isSignatureRequest = (value: unknown): value is SignatureRequestData =>
@@ -447,6 +448,8 @@ export const runTelegramSignatureRequest = async (
   const placementDescription =
     target
       ? `the detected ${target.signature.label}${
+          target.name ? ', fill its related name field' : ''
+        }${
           target.date ? ' and fill its related date field' : ''
         }`
       : instructions.placement === 'corner'

@@ -1,5 +1,5 @@
 import { getDocument, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs'
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
+import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib'
 
 export type SignaturePosition =
   | 'top-left'
@@ -33,6 +33,7 @@ export type PdfFieldTarget = {
 
 export type SignatureTarget = {
   signature: PdfFieldTarget
+  name?: PdfFieldTarget
   date?: PdfFieldTarget
 }
 
@@ -154,8 +155,47 @@ const extractHorizontalLines = (
   argumentsList: unknown[],
 ): HorizontalLine[] => {
   const lines: HorizontalLine[] = []
+  type Matrix = [number, number, number, number, number, number]
+  const identity: Matrix = [1, 0, 0, 1, 0, 0]
+  let matrix: Matrix = [...identity]
+  const matrixStack: Matrix[] = []
   for (let index = 0; index < operations.length; index += 1) {
-    if (operations[index] !== OPS.constructPath) continue
+    const operation = operations[index]
+    if (operation === OPS.save) {
+      matrixStack.push([...matrix])
+      continue
+    }
+    if (operation === OPS.restore) {
+      matrix = matrixStack.pop() ?? [...identity]
+      continue
+    }
+    if (operation === OPS.transform) {
+      const transform = readNumericValues(argumentsList[index])
+      if (!transform || transform.length !== 6) continue
+      const [a, b, c, d, e, f] = transform
+      const [currentA, currentB, currentC, currentD, currentE, currentF] =
+        matrix
+      if (
+        a === undefined ||
+        b === undefined ||
+        c === undefined ||
+        d === undefined ||
+        e === undefined ||
+        f === undefined
+      ) {
+        continue
+      }
+      matrix = [
+        currentA * a + currentC * b,
+        currentB * a + currentD * b,
+        currentA * c + currentC * d,
+        currentB * c + currentD * d,
+        currentA * e + currentC * f + currentE,
+        currentB * e + currentD * f + currentF,
+      ]
+      continue
+    }
+    if (operation !== OPS.constructPath) continue
     const operationArguments: unknown = argumentsList[index]
     if (!Array.isArray(operationArguments)) continue
     const coordinates = readNumericValues(operationArguments[2])
@@ -185,10 +225,16 @@ const extractHorizontalLines = (
       ) {
         continue
       }
+      const transformedStartX =
+        matrix[0] * startX + matrix[2] * startY + matrix[4]
+      const transformedStartY =
+        matrix[1] * startX + matrix[3] * startY + matrix[5]
+      const transformedEndX = matrix[0] * endX + matrix[2] * endY + matrix[4]
+      const transformedEndY = matrix[1] * endX + matrix[3] * endY + matrix[5]
       lines.push({
-        x1: Math.min(startX, endX),
-        x2: Math.max(startX, endX),
-        y: (startY + endY) / 2,
+        x1: Math.min(transformedStartX, transformedEndX),
+        x2: Math.max(transformedStartX, transformedEndX),
+        y: (transformedStartY + transformedEndY) / 2,
       })
     }
   }
@@ -202,6 +248,7 @@ const findLabeledFields = (
 ): PdfFieldTarget[] => {
   const labels: TextLabel[] = []
   for (const item of textItems) {
+    if (/_{3,}/.test(item.str)) continue
     const match = item.str.match(pattern)
     if (match) labels.push({ item, label: match[0].trim().replace(/:$/, '') })
   }
@@ -310,7 +357,14 @@ const signatureWidget = (annotation: PdfWidgetAnnotation) =>
 const dateWidget = (annotation: PdfWidgetAnnotation) =>
   /\b(date|dated|signed date|date signed)\b/i.test(
     normalizedFieldName(
-    `${annotation.fieldName} ${annotation.alternativeText ?? ''}`,
+      `${annotation.fieldName} ${annotation.alternativeText ?? ''}`,
+    ),
+  )
+
+const nameWidget = (annotation: PdfWidgetAnnotation) =>
+  /\b(name|signer|printed name)\b/i.test(
+    normalizedFieldName(
+      `${annotation.fieldName} ${annotation.alternativeText ?? ''}`,
     ),
   )
 
@@ -343,6 +397,81 @@ const chooseRelatedDateField = (
         Math.abs(field.y - signature.y) * 2,
     }))
     .sort((left, right) => left.distance - right.distance)[0]?.field
+}
+
+const chooseRelatedNameField = (
+  signature: PdfFieldTarget,
+  nameFields: PdfFieldTarget[],
+): PdfFieldTarget | undefined => {
+  if (nameFields.length === 0) return undefined
+  if (nameFields.length === 1) return nameFields[0]
+
+  if (signature.fieldName) {
+    const signaturePrefix = normalizedFieldName(signature.fieldName)
+      .replace(/\b(signature|sign here|signatory|signed by)\b/g, '')
+      .trim()
+    const matching = nameFields.filter((field) => {
+      if (!field.fieldName) return false
+      const name = normalizedFieldName(field.fieldName)
+        .replace(/\b(name|signer|printed)\b/g, '')
+        .trim()
+      return signaturePrefix && name.startsWith(signaturePrefix)
+    })
+    if (matching.length === 1) return matching[0]
+  }
+
+  return nameFields
+    .map((field) => ({
+      field,
+      distance:
+        Math.abs(field.x - signature.x) +
+        Math.abs(field.y - signature.y) * 2,
+    }))
+    .sort((left, right) => left.distance - right.distance)[0]?.field
+}
+
+const findInlineTextFields = (
+  textItems: PdfTextItem[],
+  pattern: RegExp,
+  font: PDFFont,
+): PdfFieldTarget[] => {
+  const fields: PdfFieldTarget[] = []
+  for (const item of textItems) {
+    const match = item.str.match(pattern)
+    const x = item.transform[4]
+    const y = item.transform[5]
+    const fontSize = Math.hypot(item.transform[0] ?? 0, item.transform[1] ?? 0)
+    const label = match?.[1]
+    const underscores = match?.[2]
+    if (
+      !match ||
+      x === undefined ||
+      y === undefined ||
+      !fontSize ||
+      !label ||
+      !underscores
+    ) {
+      continue
+    }
+
+    const prefix = item.str.slice(
+      0,
+      (match.index ?? 0) + match[0].indexOf(underscores),
+    )
+    const prefixWidth = font.widthOfTextAtSize(prefix, fontSize)
+    const blankWidth = font.widthOfTextAtSize(underscores, fontSize)
+    const measuredWidth = prefixWidth + blankWidth
+    if (measuredWidth <= 0) continue
+    const scale = item.width / measuredWidth
+    fields.push({
+      x: x + prefixWidth * scale,
+      y,
+      fieldWidth: blankWidth * scale,
+      fieldHeight: item.height,
+      label: label.toLowerCase(),
+    })
+  }
+  return fields
 }
 
 export const validateSignerName = (value: string) => {
@@ -439,6 +568,13 @@ export const resolveSignatureTarget = async (
     const dateAnnotations = widgets
       .filter(dateWidget)
       .filter((annotation) => annotation !== signatureAnnotation)
+    const nameAnnotations = widgets
+      .filter(nameWidget)
+      .filter(
+        (annotation) =>
+          annotation !== signatureAnnotation &&
+          !dateAnnotations.includes(annotation),
+      )
     const signatureField =
       signatureAnnotation !== undefined
         ? makeWidgetTarget(signatureAnnotation, 'Signature form field')
@@ -449,12 +585,44 @@ export const resolveSignatureTarget = async (
           )[0]
     if (!signatureField) return undefined
 
+    const hasInlineFields = textItems.some((item) =>
+      /\b(?:name|date)\s*:?\s*_{3,}/i.test(item.str),
+    )
+    const measurementDocument = hasInlineFields
+      ? await PDFDocument.create()
+      : undefined
+    const measurementFont = measurementDocument
+      ? await measurementDocument.embedFont(StandardFonts.Helvetica)
+      : undefined
     const dateFields = [
       ...dateAnnotations.map((annotation) =>
         makeWidgetTarget(annotation, 'Date form field'),
       ),
+      ...(measurementFont
+        ? findInlineTextFields(
+            textItems,
+            /\b(date)\s*:?\s*(_{3,})/i,
+            measurementFont,
+          )
+        : []),
       ...findLabeledFields(textItems, lines, /\bdate\b/i),
     ]
+    const nameFields = [
+      ...nameAnnotations.map((annotation) =>
+        makeWidgetTarget(annotation, 'Name form field'),
+      ),
+      ...(measurementFont
+        ? findInlineTextFields(
+            textItems,
+            /\b(name)\s*:?\s*(_{3,})/i,
+            measurementFont,
+          )
+        : []),
+    ]
+    const relatedNameField = chooseRelatedNameField(
+      signatureField,
+      nameFields,
+    )
     const relatedDateField = chooseRelatedDateField(
       signatureField,
       dateFields,
@@ -462,6 +630,7 @@ export const resolveSignatureTarget = async (
 
     return {
       signature: signatureField,
+      ...(relatedNameField ? { name: relatedNameField } : {}),
       ...(relatedDateField ? { date: relatedDateField } : {}),
     }
   } finally {
@@ -546,7 +715,11 @@ export const stampPdfWithSignature = async (
     }
   }
   const targets = options.target
-    ? [options.target.signature, options.target.date].filter(
+    ? [
+        options.target.signature,
+        options.target.name,
+        options.target.date,
+      ].filter(
         (target): target is PdfFieldTarget => target !== undefined,
       )
     : []
@@ -586,6 +759,54 @@ export const stampPdfWithSignature = async (
     }
   }
 
+  const drawInlineFieldValue = (
+    field: PdfFieldTarget,
+    value: string,
+    requestedFontSize: number,
+  ) => {
+    const fontSize = Math.min(
+      requestedFontSize,
+      field.fieldWidth / font.widthOfTextAtSize(value, 1),
+    )
+    if (fontSize < 6) {
+      throw new Error(`The detected ${field.label.toLowerCase()} field is too small to fill`)
+    }
+    page.drawRectangle({
+      x: field.x - 1,
+      y: field.y - 2,
+      width: field.fieldWidth + 2,
+      height: field.fieldHeight + 4,
+      color: rgb(1, 1, 1),
+    })
+    page.drawText(value, {
+      x: field.x,
+      y: field.y,
+      font,
+      size: fontSize,
+      color: rgb(0.1, 0.1, 0.1),
+    })
+  }
+
+  if (options.target?.name) {
+    const nameField = options.target.name
+    if (nameField.fieldName && nameField.formFieldType === 'Tx') {
+      const form = document.getForm()
+      const textField = form.getTextField(nameField.fieldName)
+      const maxLength = textField.getMaxLength()
+      if (maxLength !== undefined && options.signerName.length > maxLength) {
+        throw new Error('The detected name field is too short to fill')
+      }
+      textField.setText(options.signerName)
+      form.updateFieldAppearances(font)
+    } else {
+      drawInlineFieldValue(
+        nameField,
+        options.signerName,
+        Math.min(11, Math.max(6, nameField.fieldHeight * 0.9)),
+      )
+    }
+  }
+
   if (options.target?.date) {
     const dateField = options.target.date
     const [year, month, day] = options.timestamp.slice(0, 10).split('-')
@@ -612,20 +833,11 @@ export const stampPdfWithSignature = async (
       textField.setText(dateValue)
       form.updateFieldAppearances(font)
     } else {
-      const dateFontSize = Math.min(
-        11,
-        Math.max(6, dateField.fieldHeight * 0.6),
+      drawInlineFieldValue(
+        dateField,
+        dateValue,
+        Math.min(11, Math.max(6, dateField.fieldHeight * 0.9)),
       )
-      if (font.widthOfTextAtSize(dateValue, dateFontSize) > dateField.fieldWidth) {
-        throw new Error('The detected date field is too small to fill')
-      }
-      page.drawText(dateValue, {
-        x: dateField.x + 2,
-        y: dateField.y,
-        font,
-        size: dateFontSize,
-        color: rgb(0.1, 0.1, 0.1),
-      })
     }
   }
 
@@ -666,5 +878,5 @@ export const stampPdfWithSignature = async (
     },
   )
 
-  return Buffer.from(await document.save())
+  return Buffer.from(await document.save({ useObjectStreams: false }))
 }

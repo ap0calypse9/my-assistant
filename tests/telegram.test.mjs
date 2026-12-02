@@ -9,7 +9,15 @@ import {
   sendTelegramDocument,
   sendTelegramPhoto,
 } from '../src/telegram-api.ts'
-import { PDFDocument } from 'pdf-lib'
+import {
+  concatTransformationMatrix,
+  lineTo,
+  moveTo,
+  PDFDocument,
+  popGraphicsState,
+  pushGraphicsState,
+  stroke,
+} from 'pdf-lib'
 import { Jimp, JimpMime } from 'jimp'
 import {
   parseSignatureInstructions,
@@ -560,6 +568,74 @@ test('detects labeled signature and date lines and declines unlabelled PDFs', as
   )
 })
 
+test('detects transformed signature rules and fills inline name and date blanks', async () => {
+  const document = await PDFDocument.create()
+  const page = document.addPage([612, 792])
+  page.drawText('Signature', { x: 181, y: 708, size: 8 })
+  page.drawText('Name: ______________________________', {
+    x: 181,
+    y: 682,
+    size: 9.2,
+  })
+  page.drawText('Date: _______________________________', {
+    x: 181,
+    y: 668,
+    size: 9.2,
+  })
+  page.pushOperators(
+    pushGraphicsState(),
+    concatTransformationMatrix(1, 0, 0, 1, 181, 716),
+    moveTo(0, 0),
+    lineTo(204, 0),
+    stroke(),
+    popGraphicsState(),
+  )
+
+  const pdfBytes = await document.save()
+  const target = await resolveSignatureTarget(pdfBytes, 1)
+  assert.ok(target)
+  assert.equal(target.signature.label, 'Signature')
+  assert.ok(Math.abs(target.signature.x - 181) < 1)
+  assert.ok(Math.abs(target.signature.y - 718) < 1)
+  assert.ok(target.name)
+  assert.ok(target.date)
+  assert.ok(target.name.x > 200 && target.name.x < 220)
+  assert.ok(target.date.x > 200 && target.date.x < 220)
+  assert.ok(target.name.fieldWidth > 100)
+  assert.ok(target.date.fieldWidth > 100)
+
+  const signaturePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
+    'base64',
+  )
+  const stampedPdf = await stampPdfWithSignature(pdfBytes, signaturePng, {
+    pageNumber: 1,
+    position: 'bottom-right',
+    signerName: 'Jane Doe',
+    timestamp: '2026-01-02T03:04:05.000Z',
+    target,
+  })
+  const loadingTask = getDocument({
+    data: new Uint8Array(stampedPdf),
+    useSystemFonts: true,
+    useWorkerFetch: false,
+  })
+  try {
+    const stampedDocument = await loadingTask.promise
+    const text = await stampedDocument.getPage(1).then((stampedPage) =>
+      stampedPage.getTextContent(),
+    )
+    const stampedText = text.items
+      .filter((item) => 'str' in item)
+      .map((item) => item.str)
+      .join(' ')
+    assert.match(stampedText, /Jane Doe/)
+    assert.match(stampedText, /2026-01-02/)
+  } finally {
+    await loadingTask.destroy()
+  }
+})
+
 test('detects AcroForm signature and date widgets and fills the date field', async () => {
   const document = await PDFDocument.create()
   const page = document.addPage([612, 792])
@@ -570,6 +646,13 @@ test('detects AcroForm signature and date widgets and fills the date field', asy
     y: 560,
     width: 180,
     height: 36,
+  })
+  const nameField = form.createTextField('party_a_name')
+  nameField.addToPage(page, {
+    x: 72,
+    y: 530,
+    width: 180,
+    height: 20,
   })
   const dateField = form.createTextField('party_a_date')
   dateField.setMaxLength(8)
@@ -584,6 +667,7 @@ test('detects AcroForm signature and date widgets and fills the date field', asy
   const target = await resolveSignatureTarget(pdfBytes, 1)
   assert.ok(target)
   assert.equal(target.signature.fieldName, 'party_a_signature')
+  assert.equal(target.name?.fieldName, 'party_a_name')
   assert.equal(target.date?.fieldName, 'party_a_date')
 
   const signaturePng = Buffer.from(
@@ -602,9 +686,13 @@ test('detects AcroForm signature and date widgets and fills the date field', asy
     stampedDocument.getForm().getTextField('party_a_date').getText(),
     '01/02/26',
   )
+  assert.equal(
+    stampedDocument.getForm().getTextField('party_a_name').getText(),
+    'Test Signer',
+  )
   assert.deepEqual(
     stampedDocument.getForm().getFields().map((field) => field.getName()),
-    ['party_a_date'],
+    ['party_a_name', 'party_a_date'],
   )
 })
 
