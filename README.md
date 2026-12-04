@@ -17,6 +17,14 @@ npm run db:migrate:telegram-history
 
 The script reads `DATABASE_URL_UNPOOLED` from `.env` and does not print the connection string. Configure `TELEGRAM_HISTORY_LIMIT` (default `10`) and `TELEGRAM_HISTORY_CHAR_BUDGET` (default `6000`) on the app host if you want to override the memory limits.
 
+## Neon channel identities
+
+Drizzle ORM uses the existing `pg` connection pool for application queries. Its schema is in `src/db/schema.ts`; Drizzle Kit reads `.env.local` or `.env` and uses `DATABASE_URL_UNPOOLED` for schema pushes. Keep `DATABASE_URL` pooled for runtime requests.
+
+The `channel_identifiers` table maps a Telegram `external_user_id` to a Clerk `clerk_user_id`. `platform` is text constrained to `telegram`, and a unique index on `(platform, external_user_id)` prevents one Telegram account from being linked to multiple Clerk users. Multiple channel identifiers may map to a Clerk user. `linked_at` is recorded in UTC as a timezone-aware timestamp.
+
+Use `npm run db:push` to sync this Drizzle schema to Neon. The Drizzle config filters pushes to `channel_identifiers`, so unrelated tables such as `telegram_messages` are not modified. `npm run db:push -- --verbose` prints SQL before applying it; it is not a dry run. Pushes use the direct `DATABASE_URL_UNPOOLED` connection. This schema is only the persistence layer: the Telegram webhook still needs an authenticated account-linking flow and an identity lookup before conversations are scoped to Clerk users. The table alone does not authenticate Telegram requests.
+
 ## Telegram web lookups
 
 The Telegram assistant can search for current information and read public pages users link to. Add `FIRECRAWL_API_KEY` to the Railway service's environment variables and to your local, git-ignored `.env` file. The bot limits each reply to two web lookups and sends no more than 8,000 scraped characters to Gemini. If the key is missing or a lookup fails, it answers without web results and briefly notes that it could not verify the information.

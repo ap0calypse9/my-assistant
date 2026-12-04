@@ -6,6 +6,7 @@
     "inngest:dev": "npx --ignore-scripts=false inngest-cli@latest dev --no-discovery -u http://localhost:3000/api/inngest",
     "daytona:hello-world": "node --env-file-if-exists=.env --import tsx src/daytona-hello-world.ts",
     "db:migrate:telegram-history": "node --env-file-if-exists=.env scripts/migrate-telegram-history.mjs",
+    "db:push": "drizzle-kit push",
     "build": "tsc && esbuild src/signature-image-worker.ts --bundle --platform=node --format=cjs --outfile=dist/signature-image-worker.cjs --minify",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "test": "node --import tsx --test"
@@ -17,6 +18,8 @@
     "@neon/config": "^1.14.6",
     "@neon/env": "^2.1.9",
     "ai": "^7.0.181",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "^0.45.4",
     "firecrawl": "^4.57.0",
     "hono": "^4.13.16",
     "inngest": "^4.0.0",
@@ -29,6 +32,7 @@
     "@hono/cli": "^1.0.0-rc.9",
     "@types/node": "^26.1.1",
     "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.0",
     "typescript": "^7.0.2"

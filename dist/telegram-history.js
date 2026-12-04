@@ -1,16 +1,7 @@
-import { Pool } from 'pg';
-let pool;
-const getPool = () => {
-    const connectionString = process.env.DATABASE_URL;
-    if (!connectionString) {
-        throw new Error('DATABASE_URL is not configured');
-    }
-    pool ??= new Pool({ connectionString, max: 5 });
-    return pool;
-};
+import { getPostgresPool } from './db/index.js';
 export const telegramHistory = {
     async loadLastMessages(chatId, limit) {
-        const result = await getPool().query(`SELECT role, text
+        const result = await getPostgresPool().query(`SELECT role, text
        FROM telegram_messages
        WHERE chat_id = $1
        ORDER BY created_at DESC, update_id DESC,
@@ -19,12 +10,12 @@ export const telegramHistory = {
         return result.rows.reverse();
     },
     async saveTurn(chatId, updateId, userText, assistantText) {
-        await getPool().query(`INSERT INTO telegram_messages (chat_id, update_id, role, text)
+        await getPostgresPool().query(`INSERT INTO telegram_messages (chat_id, update_id, role, text)
        VALUES ($1, $2, 'user', $3), ($1, $2, 'assistant', $4)
        ON CONFLICT (chat_id, update_id, role) DO NOTHING`, [String(chatId), updateId, userText, assistantText]);
     },
     async clearChat(chatId) {
-        await getPool().query('DELETE FROM telegram_messages WHERE chat_id = $1', [
+        await getPostgresPool().query('DELETE FROM telegram_messages WHERE chat_id = $1', [
             String(chatId),
         ]);
     },

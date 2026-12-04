@@ -1,4 +1,4 @@
-import { Pool } from 'pg'
+import { getPostgresPool } from './db/index.js'
 
 export type ChatId = number | string
 export type ChatRole = 'user' | 'assistant'
@@ -8,21 +8,9 @@ export type ChatMessage = {
   text: string
 }
 
-let pool: Pool | undefined
-
-const getPool = () => {
-  const connectionString = process.env.DATABASE_URL
-  if (!connectionString) {
-    throw new Error('DATABASE_URL is not configured')
-  }
-
-  pool ??= new Pool({ connectionString, max: 5 })
-  return pool
-}
-
 export const telegramHistory = {
   async loadLastMessages(chatId: ChatId, limit: number): Promise<ChatMessage[]> {
-    const result = await getPool().query<ChatMessage>(
+    const result = await getPostgresPool().query<ChatMessage>(
       `SELECT role, text
        FROM telegram_messages
        WHERE chat_id = $1
@@ -41,7 +29,7 @@ export const telegramHistory = {
     userText: string,
     assistantText: string,
   ): Promise<void> {
-    await getPool().query(
+    await getPostgresPool().query(
       `INSERT INTO telegram_messages (chat_id, update_id, role, text)
        VALUES ($1, $2, 'user', $3), ($1, $2, 'assistant', $4)
        ON CONFLICT (chat_id, update_id, role) DO NOTHING`,
@@ -50,7 +38,7 @@ export const telegramHistory = {
   },
 
   async clearChat(chatId: ChatId): Promise<void> {
-    await getPool().query('DELETE FROM telegram_messages WHERE chat_id = $1', [
+    await getPostgresPool().query('DELETE FROM telegram_messages WHERE chat_id = $1', [
       String(chatId),
     ])
   },
