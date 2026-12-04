@@ -15,10 +15,6 @@ app.get('/', (c) => {
   return c.text('Hello Railway!')
 })
 
-app.get('/marco', (c) => {
-  return c.text('polo')
-})
-
 app.route('/telegram', telegram)
 app.on(
   ['GET', 'POST', 'PUT'],

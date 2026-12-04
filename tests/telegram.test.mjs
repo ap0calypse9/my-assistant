@@ -299,6 +299,13 @@ const generatedResponse = () =>
     ],
   })
 
+test('does not expose the former mock router endpoint', async () => {
+  const response = await app.request('/marco')
+
+  assert.equal(response.status, 404)
+  assert.equal(await response.text(), '404 Not Found')
+})
+
 test('enqueues a Telegram update using update_id and returns immediately', async (t) => {
   configureEnv(t)
   delete process.env.TELEGRAM_BOT_TOKEN
