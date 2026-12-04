@@ -24,7 +24,7 @@ import {
   resolveSignatureTarget,
   stampPdfWithSignature,
 } from '../src/pdf-signature.ts'
-import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
+import { getDocument, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { createDaytonaComputerTools } from '../src/daytona-computer-tools.ts'
 import {
   runTelegramSignatureCommand,
@@ -604,10 +604,11 @@ test('detects transformed signature rules and fills inline name and date blanks'
   assert.ok(target.name.fieldWidth > 100)
   assert.ok(target.date.fieldWidth > 100)
 
-  const signaturePng = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ptcAAAAASUVORK5CYII=',
-    'base64',
-  )
+  const signaturePng = await new Jimp({
+    width: 200,
+    height: 160,
+    color: 0x202020ff,
+  }).getBuffer(JimpMime.png)
   const stampedPdf = await stampPdfWithSignature(pdfBytes, signaturePng, {
     pageNumber: 1,
     position: 'bottom-right',
@@ -622,13 +623,41 @@ test('detects transformed signature rules and fills inline name and date blanks'
   })
   try {
     const stampedDocument = await loadingTask.promise
-    const text = await stampedDocument.getPage(1).then((stampedPage) =>
+    const stampedPage = await stampedDocument.getPage(1)
+    const [text, operatorList] = await Promise.all([
       stampedPage.getTextContent(),
-    )
+      stampedPage.getOperatorList(),
+    ])
     const stampedText = text.items
       .filter((item) => 'str' in item)
       .map((item) => item.str)
       .join(' ')
+    const imageIndex = operatorList.fnArray.findIndex(
+      (operation) => operation === OPS.paintImageXObject,
+    )
+    assert.notEqual(imageIndex, -1)
+    const transforms = operatorList.fnArray
+      .slice(0, imageIndex)
+      .map((operation, index) =>
+        operation === OPS.transform
+          ? operatorList.argsArray[index]
+          : undefined,
+      )
+      .filter((value) => Array.isArray(value))
+    const sizeTransform = transforms.find(
+      (transform) => transform[0] > 100 && transform[3] > 0,
+    )
+    const expectedImageX =
+      target.signature.x + (target.signature.fieldWidth - 612 * 0.3) / 2
+    const positionTransform = transforms.find(
+      (transform) =>
+        Math.abs(transform[4] - expectedImageX) < 1 &&
+        Math.abs(transform[5] - target.signature.y) < 1,
+    )
+    assert.ok(sizeTransform)
+    assert.ok(Math.abs(sizeTransform[0] - 612 * 0.3) < 1)
+    assert.ok(Math.abs(sizeTransform[3] - 48) < 1)
+    assert.ok(positionTransform)
     assert.match(stampedText, /Jane Doe/)
     assert.match(stampedText, /2026-01-02/)
   } finally {

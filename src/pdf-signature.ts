@@ -671,21 +671,24 @@ export const stampPdfWithSignature = async (
   const signature = await document.embedPng(signaturePng)
   const signatureTarget = options.target?.signature
   const signatureWidthLimit = signatureTarget
-    ? Math.min(150, Math.max(1, signatureTarget.fieldWidth - 8))
+    ? Math.min(pageWidth * 0.3, Math.max(1, signatureTarget.fieldWidth - 8))
     : Math.min(blockWidth * 0.48, 150)
   const signatureHeightLimit = signatureTarget
     ? Math.min(
-        40,
+        48,
         Math.max(1, signatureTarget.fieldHeight > 28
           ? signatureTarget.fieldHeight - 4
-          : 24),
+          : 48),
       )
     : 40
   const imageScale = Math.min(
     signatureWidthLimit / signature.width,
     signatureHeightLimit / signature.height,
   )
-  const imageWidth = signature.width * imageScale
+  // Fill the signature line when a tall source image reaches the height cap.
+  const imageWidth = signatureTarget
+    ? signatureWidthLimit
+    : signature.width * imageScale
   const imageHeight = signature.height * imageScale
   const metadataX = Math.min(signatureWidthLimit, blockWidth * 0.48) + 12
   const metadataWidth = blockWidth - metadataX
